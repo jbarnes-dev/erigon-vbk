@@ -878,5 +878,10 @@ func blockAmountRetireCutoffTxNum(ctx context.Context, tx kv.Tx, blockReader dbs
 	if cutoffBlock == 0 {
 		return 0, nil
 	}
-	return blockReader.TxnumReader().Min(ctx, tx, cutoffBlock)
+	// Min falls back to the tip for a missing mapping, which could retire retained history.
+	txNum, found, err := blockReader.TxnumReader().MinExact(ctx, tx, nil, cutoffBlock)
+	if err != nil || !found {
+		return 0, err
+	}
+	return txNum, nil
 }

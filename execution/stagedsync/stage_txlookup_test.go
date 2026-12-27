@@ -364,3 +364,12 @@ func mustGet(t *testing.T, tx kv.Tx, k []byte) []byte {
 	require.NoError(t, err)
 	return v
 }
+
+func TestTxLookupStart(t *testing.T) {
+	first := prune.FromBlock(18_272_986)
+	require.Equal(t, uint64(first), txLookupStart(0, 0, 30_000_000, first))
+	require.Equal(t, uint64(first)+1, txLookupStart(uint64(first), 0, 30_000_000, first))
+	require.Equal(t, uint64(first)+1, txLookupStart(0, uint64(first), 30_000_000, first))
+	require.Zero(t, txLookupStart(0, 0, 100, first))
+	require.Equal(t, uint64(91), txLookupStart(0, 0, 100, prune.Distance(10)))
+}

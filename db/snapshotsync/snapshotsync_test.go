@@ -91,6 +91,32 @@ func (f *fakeBlockReader) IterateFrozenBodies(_ kv.Getter, fn func(blockNum, bas
 	return nil
 }
 
+func TestFixedHistoryDownload(t *testing.T) {
+	const first = prune.FromBlock(18_272_986)
+	pm := prune.Mode{Initialised: true, Blocks: first, History: first, CommitmentHistory: first}
+	br := &fakeBlockReader{frozenMax: 30_000_000}
+	blocks, history := computeBlocksToPrune(br, pm)
+	require.Equal(t, uint64(first), blocks)
+	require.Equal(t, uint64(first), history)
+	require.Equal(t, history, pm.CommitmentHistoryAmount().PruneTo(br.frozenMax))
+	items := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{
+		{Name: "v1.0-017000-018000-transactions.seg"},
+		{Name: "v1.0-018000-019000-transactions.seg"},
+		{Name: "v1.0-017000-018000-bodies.seg"},
+		{Name: "domain/v1.0-accounts.0-16.kv"},
+		{Name: "history/v1.0-accounts.0-16.v"},
+		{Name: "history/v1.0-commitment.16-32.v"},
+		{Name: "idx/v1.0-storage.0-16.ef"},
+	}}
+	skip, err := buildBlackListForPruning(pm, nil, 16, 16, 0, br.frozenMax, blocks, items)
+	require.NoError(t, err)
+	require.Equal(t, map[string]struct{}{
+		"v1.0-017000-018000-transactions.seg": {},
+		"history/v1.0-accounts.0-16.v":        {},
+		"idx/v1.0-storage.0-16.ef":            {},
+	}, skip)
+}
+
 func TestBlackListForPruning(t *testing.T) {
 	c, ok := snapcfg.KnownCfg(networkname.Mainnet)
 	if !ok {
@@ -678,6 +704,11 @@ func TestIsReceiptsSegmentPruned(t *testing.T) {
 	t.Run("pruneHeight=0 keeps everything", func(t *testing.T) {
 		p := snapcfg.PreverifiedItem{Name: logIdx(0, 16)}
 		assert.False(t, isReceiptsSegmentPruned(context.Background(), tx, rawdbv3.TxNums, p, stepSize, 0))
+	})
+
+	t.Run("missing boundary keeps the segment", func(t *testing.T) {
+		p := snapcfg.PreverifiedItem{Name: logIdx(0, 16)}
+		require.False(t, isReceiptsSegmentPruned(t.Context(), tx, rawdbv3.TxNums, p, stepSize, 100))
 	})
 }
 

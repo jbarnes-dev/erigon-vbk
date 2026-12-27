@@ -571,9 +571,12 @@ func isReceiptsSegmentPruned(ctx context.Context, tx kv.Tx, txNumsReader rawdbv3
 	if !ok {
 		return false
 	}
-	minTxNum, err := txNumsReader.Min(ctx, tx, pruneHeight)
+	minTxNum, found, err := txNumsReader.MinExact(ctx, tx, nil, pruneHeight)
 	if err != nil {
 		log.Crit("Failed to get minimum transaction number", "err", err)
+		return false
+	}
+	if !found {
 		return false
 	}
 	minStep := minTxNum / stepSize

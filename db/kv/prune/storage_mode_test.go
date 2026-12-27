@@ -310,6 +310,60 @@ var distanceTests = []struct {
 	{3_000_000, 1_000_000, 2_000_000},
 }
 
+func TestFromBlock(t *testing.T) {
+	const first = FromBlock(18_272_986)
+	require.Zero(t, first.PruneTo(0))
+	require.Zero(t, first.PruneTo(18_272_985))
+	require.Zero(t, first.PruneTo(18_272_986 + 262_143))
+	require.Equal(t, uint64(first), first.PruneTo(18_272_986+262_144))
+	require.Equal(t, uint64(first), first.PruneTo(50_000_000))
+
+	_, tx := mdbxtest.NewTestTx(t)
+	previous := ArchiveMode
+	previous.CommitmentHistory = Distance(12_000_000)
+	previous.Receipts = Distance(262_144)
+	initStoredMode(t, tx, previous)
+	fixed := previous
+	fixed.History, fixed.Blocks, fixed.CommitmentHistory = first, first, first
+	for range 2 {
+		got, err := EnsureNotChanged(tx, fixed)
+		require.NoError(t, err)
+		require.Equal(t, fixed, got)
+		stored, err := Get(tx)
+		require.NoError(t, err)
+		require.Equal(t, fixed, stored)
+	}
+	_, err := EnsureNotChanged(tx, previous)
+	require.Error(t, err)
+	_, err = EnsureNotChanged(tx, FullMode)
+	require.Error(t, err)
+	changed := fixed
+	changed.Receipts = Distance(400_000)
+	_, err = EnsureNotChanged(tx, changed)
+	require.NoError(t, err)
+	changed.History, changed.Blocks, changed.CommitmentHistory = first+1, first+1, first+1
+	_, err = EnsureNotChanged(tx, changed)
+	require.Error(t, err)
+}
+
+func TestFromBlockRejectsMixedPolicies(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	const first = FromBlock(262_144)
+	fixed := ArchiveMode
+	fixed.History, fixed.Blocks, fixed.CommitmentHistory = first, first, first
+	require.NoError(t, fixed.Validate())
+	require.False(t, modeEquals(fixed, FullMode))
+	require.False(t, isRetentionWindowChange(FullMode, fixed))
+	require.NoError(t, overwriteStoredMode(tx, fixed))
+	require.NoError(t, writeBlockAmount(tx, kv.PruneHistory, Distance(first)))
+	_, err := Get(tx)
+	require.Error(t, err)
+	fixed.Blocks = Distance(first)
+	require.Error(t, fixed.Validate())
+	fixed.History, fixed.Blocks, fixed.CommitmentHistory = FromBlock(0), FromBlock(0), FromBlock(0)
+	require.Error(t, fixed.Validate())
+}
+
 func TestDistancePruneTo(t *testing.T) {
 	for _, tt := range distanceTests {
 		t.Run(strconv.FormatUint(tt.pruneTo, 10), func(t *testing.T) {

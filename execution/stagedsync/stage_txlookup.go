@@ -54,6 +54,22 @@ func StageTxLookupCfg(
 	}
 }
 
+func txLookupStart(progress, frozen, end uint64, history prune.BlockAmount) uint64 {
+	last := max(progress, frozen)
+	if history.Enabled() {
+		cutoff := history.PruneTo(end)
+		if _, fixed := history.(prune.FromBlock); fixed && cutoff > last {
+			// The fixed height is the first block to index, while progress and frozen are inclusive.
+			return cutoff
+		}
+		last = max(last, cutoff)
+	}
+	if last == 0 {
+		return 0
+	}
+	return last + 1
+}
+
 func SpawnTxLookup(s *StageState, tx kv.RwTx, toBlock uint64, cfg TxLookupCfg, ctx context.Context, logger log.Logger) (err error) {
 	logPrefix := s.LogPrefix()
 	endBlock, err := s.ExecutionAt(tx)
@@ -67,22 +83,7 @@ func SpawnTxLookup(s *StageState, tx kv.RwTx, toBlock uint64, cfg TxLookupCfg, c
 		endBlock = min(endBlock, toBlock)
 	}
 
-	startBlock := s.BlockNumber
-	if cfg.prune.History.Enabled() {
-		pruneTo := cfg.prune.History.PruneTo(endBlock)
-		if startBlock < pruneTo {
-			startBlock = pruneTo
-		}
-	}
-
-	if cfg.blockReader.FrozenBlocks() > startBlock {
-		// Snapshot .idx files already have TxLookup index - then no reason iterate over them here
-		startBlock = cfg.blockReader.FrozenBlocks()
-	}
-
-	if startBlock > 0 {
-		startBlock++
-	}
+	startBlock := txLookupStart(s.BlockNumber, cfg.blockReader.FrozenBlocks(), endBlock, cfg.prune.History)
 	// etl.Transform uses ExtractEndKey as exclusive bound, therefore endBlock + 1
 	if err = txnLookupTransform(logPrefix, tx, startBlock, endBlock+1, ctx, cfg, logger); err != nil {
 		return fmt.Errorf("txnLookupTransform: %w", err)

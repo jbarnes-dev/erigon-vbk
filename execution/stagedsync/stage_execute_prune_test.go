@@ -68,6 +68,24 @@ func TestRetireCutoffs_ConvertsBlockDistanceToTxNum(t *testing.T) {
 		require.True(t, cutoffs.IsNoop())
 	})
 
+	t.Run("fixed cutoff keeps the first transaction of the chosen block", func(t *testing.T) {
+		const first = prune.FromBlock(20)
+		pm := prune.Mode{Initialised: true, History: first, Blocks: first, CommitmentHistory: first}
+		for _, head := range []uint64{1_000_000, 30_000_000} {
+			cutoffs, err := historyRetireCutoffs(ctx, tx, br, pm, head)
+			require.NoError(t, err)
+			require.Equal(t, uint64(200), cutoffs.Default)
+			require.Equal(t, uint64(200), cutoffs.PerDomain[kv.CommitmentDomain])
+			require.Equal(t, uint64(200), cutoffs.PerDomain[kv.RCacheDomain])
+		}
+	})
+
+	t.Run("missing fixed boundary never falls back to the latest transaction", func(t *testing.T) {
+		cutoff, err := blockAmountRetireCutoffTxNum(ctx, tx, br, prune.FromBlock(100), 1_000_000)
+		require.NoError(t, err)
+		require.Zero(t, cutoff)
+	})
+
 	t.Run("history not accumulated yet -> nothing retirable", func(t *testing.T) {
 		pm := prune.Mode{Initialised: true, History: prune.Distance(1_000_000)}
 		cutoffs, err := historyRetireCutoffs(ctx, tx, br, pm, forward)

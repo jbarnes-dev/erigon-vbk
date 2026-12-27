@@ -101,6 +101,12 @@ func (m Mode) String() string {
 	if !m.Initialised {
 		return archiveModeStr
 	}
+	if first, ok := m.History.(FromBlock); ok {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "archive --prune.from=%d", first)
+		appendReceipts(&sb, m)
+		return sb.String()
+	}
 	// Exact named matches first.
 	switch {
 	case modeEquals(m, FullMode):
@@ -161,10 +167,9 @@ func (m Mode) String() string {
 }
 
 func modeEquals(a, b Mode) bool {
-	return a.History.toValue() == b.History.toValue() &&
-		a.Blocks.toValue() == b.Blocks.toValue() &&
-		commitmentHistoryOrDefault(a.CommitmentHistory).toValue() == commitmentHistoryOrDefault(b.CommitmentHistory).toValue() &&
-		receiptsOrDefault(a.Receipts).toValue() == receiptsOrDefault(b.Receipts).toValue()
+	return a.History == b.History && a.Blocks == b.Blocks &&
+		a.CommitmentHistoryAmount() == b.CommitmentHistoryAmount() &&
+		a.ReceiptsAmount() == b.ReceiptsAmount()
 }
 
 func appendCommitmentHistory(sb *strings.Builder, m Mode) {
@@ -218,12 +223,33 @@ func FromCli(pruneMode string, distanceHistory, distanceBlocks, commitmentHistor
 // retention: commitment history older than --prune.distance can't serve
 // eth_getProof, so the excess is wasted. Unbounded windows impose no bound.
 func (m Mode) Validate() error {
+	if err := m.validateFromBlock(); err != nil {
+		return err
+	}
 	commitmentHistory := commitmentHistoryOrDefault(m.CommitmentHistory)
 	if !commitmentHistory.Enabled() || m.History == nil || !m.History.Enabled() {
 		return nil
 	}
 	if commitment, history := commitmentHistory.toValue(), m.History.toValue(); commitment > history {
 		return fmt.Errorf("--prune.commitment-history.distance=%d exceeds --prune.distance=%d; commitment history older than state-history retention cannot serve eth_getProof", commitment, history)
+	}
+	return nil
+}
+
+func (m Mode) validateFromBlock() error {
+	if _, ok := m.Receipts.(FromBlock); ok {
+		return errors.New("receipt cache cannot use a fixed block height")
+	}
+	for _, amount := range []BlockAmount{m.History, m.Blocks, m.CommitmentHistory} {
+		if first, ok := amount.(FromBlock); ok {
+			if first == 0 || first > math.MaxInt64 {
+				return fmt.Errorf("invalid --prune.from height %d", first)
+			}
+			if m.History != first || m.Blocks != first || m.CommitmentHistory != first {
+				return errors.New("--prune.from requires the same fixed height for state, blocks and commitment history")
+			}
+			break
+		}
 	}
 	return nil
 }
@@ -264,7 +290,7 @@ func Get(db kv.Getter) (Mode, error) {
 		prune.Receipts = blockAmount
 	}
 
-	return prune, nil
+	return prune, prune.validateFromBlock()
 }
 
 const (
@@ -283,6 +309,21 @@ type BlockAmount interface {
 	toValue() uint64
 	dbType() []byte
 }
+
+// FromBlock keeps the named block and all later blocks. During sync, wait
+// until the full-node retention window fits above it before retiring files.
+type FromBlock uint64
+
+func (f FromBlock) PruneTo(head uint64) uint64 {
+	if uint64(f) > Distance(config3.DefaultPruneDistance).PruneTo(head) {
+		return 0
+	}
+	return uint64(f)
+}
+
+func (f FromBlock) Enabled() bool   { return true }
+func (f FromBlock) toValue() uint64 { return uint64(f) }
+func (f FromBlock) dbType() []byte  { return kv.PruneTypeFromBlock }
 
 // Distance amount of blocks to keep in DB
 // but manual manipulation with such distance is very unsafe
@@ -347,9 +388,8 @@ func EnsureNotChanged(tx kv.GetPut, pruneMode Mode) (Mode, error) {
 		// without operator intervention, and operators can revert if needed
 		// even after the auto-upgrade rewrites the persisted value. Accept
 		// such changes, rewrite the persisted value so we don't warn on
-		// every restart, and log the transition. KeepAllBlocksPruneMode
-		// transitions remain rejected — narrowing from "keep all" is
-		// destructive enough to require explicit operator action.
+		// every restart, and log the transition. Moving from a full archive
+		// to a fixed floor requires an explicit --prune.from.
 		if isRetentionWindowChange(pm, pruneMode) {
 			log.Warn("[prune] retention window changed from previous run; already-pruned data cannot be recovered",
 				"previous", pm.String(), "current", pruneMode.String())
@@ -366,8 +406,8 @@ func EnsureNotChanged(tx kv.GetPut, pruneMode Mode) (Mode, error) {
 	return pm, nil
 }
 
-// isRetentionWindowChange reports whether persisted and requested differ only
-// in the size of their block-retention windows.
+// isRetentionWindowChange allows a one-way archive to fixed-floor transition
+// and the following changes to rolling retention.
 //
 // For History: only finite↔finite transitions are accepted (any direction).
 // Toggling between archive (KeepPostMergeBlocksPruneMode sentinel) and a finite
@@ -385,6 +425,10 @@ func isRetentionWindowChange(persisted, requested Mode) bool {
 		persisted.CommitmentHistory == requested.CommitmentHistory &&
 		persisted.Receipts == requested.Receipts {
 		return false
+	}
+	if _, fixed := requested.History.(FromBlock); fixed && persisted.History != requested.History {
+		return persisted.History == ArchiveMode.History && persisted.Blocks == ArchiveMode.Blocks &&
+			requested.validateFromBlock() == nil
 	}
 	historyOK := persisted.History == requested.History ||
 		(isFiniteDistance(persisted.History) && isFiniteDistance(requested.History))
@@ -526,19 +570,18 @@ func setIfNotExist(db kv.GetPut, pm Mode) error {
 }
 
 func createBlockAmount(pruneType []byte, v []byte) (BlockAmount, error) {
-	var blockAmount BlockAmount
-
+	if len(v) != 8 {
+		return nil, fmt.Errorf("prune distance must be 8 bytes, got %d bytes", len(v))
+	}
+	value := binary.BigEndian.Uint64(v)
 	switch string(pruneType) {
 	case string(kv.PruneTypeOlder):
-		if len(v) != 8 {
-			return nil, fmt.Errorf("prune distance must be 8 bytes, got %d bytes", len(v))
-		}
-		blockAmount = Distance(binary.BigEndian.Uint64(v))
+		return Distance(value), nil
+	case string(kv.PruneTypeFromBlock):
+		return FromBlock(value), nil
 	default:
 		return nil, fmt.Errorf("unexpected block amount type: %s", string(pruneType))
 	}
-
-	return blockAmount, nil
 }
 
 func get(db kv.Getter, key []byte) (BlockAmount, error) {

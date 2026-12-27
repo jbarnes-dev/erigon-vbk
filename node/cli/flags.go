@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -83,6 +84,10 @@ var (
 				archive: Keep the entire state history and all blocks,
 				minimal: Keep only latest state`,
 		Value: "full",
+	}
+	PruneFromFlag = cli.StringFlag{
+		Name:  "prune.from",
+		Usage: "Permanently prune transactions, state, indexes and proof history before this decimal block (inclusive first retained block). Requires --prune.mode=archive and --prune.include-commitment-history",
 	}
 	PruneDistanceFlag = cli.StringFlag{
 		Name:  "prune.distance",
@@ -230,6 +235,24 @@ func BuildEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeCfg *nodecfg.
 	applyRemainingEthFlags(ctx, cfg, logger)
 }
 
+func applyPruneFrom(mode *prune.Mode, value string, proofs bool, isSet func(string) bool) error {
+	if mode.History != prune.ArchiveMode.History || mode.Blocks != prune.ArchiveMode.Blocks || !proofs {
+		return fmt.Errorf("--prune.from requires --prune.mode=archive and --prune.include-commitment-history")
+	}
+	for _, name := range []string{PruneDistanceFlag.Name, PruneBlocksDistanceFlag.Name, utils.CommitmentHistoryDistanceFlag.Name} {
+		if isSet(name) {
+			return fmt.Errorf("--prune.from conflicts with --%s", name)
+		}
+	}
+	n, err := strconv.ParseUint(value, 10, 63)
+	if err != nil || n == 0 {
+		return fmt.Errorf("invalid --prune.from %q: expected a positive decimal block height", value)
+	}
+	first := prune.FromBlock(n)
+	mode.History, mode.Blocks, mode.CommitmentHistory = first, first, first
+	return nil
+}
+
 func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logger) {
 	chainId := cfg.NetworkID
 	if cfg.Genesis != nil {
@@ -248,6 +271,9 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 		utils.Fatalf("--%s requires --%s", utils.PersistReceiptsDistanceFlag.Name, utils.PersistReceiptsV2Flag.Name)
 	}
 	mode, err := prune.FromCli(ctx.String(PruneModeFlag.Name), distance, blockDistance, commitmentHistoryOlder, receiptsDistance)
+	if err == nil && ctx.IsSet(PruneFromFlag.Name) {
+		err = applyPruneFrom(&mode, ctx.String(PruneFromFlag.Name), cfg.KeepExecutionProofs, ctx.IsSet)
+	}
 	if err != nil {
 		utils.Fatalf(fmt.Sprintf("error while parsing mode: %v", err))
 	}
@@ -338,6 +364,10 @@ func ApplyFlagsForEthConfigCobra(f *pflag.FlagSet, cfg *ethconfig.Config) {
 	}
 
 	mode, err := prune.FromCli(pruneMode, pruneDistance, pruneBlockDistance, commitmentHistoryOlder, receiptsDistance)
+	if err == nil && f.Changed(PruneFromFlag.Name) {
+		cfg.KeepExecutionProofs = cobraBoolValueOrDefault(f, utils.KeepExecutionProofsFlag.Name, cfg.KeepExecutionProofs)
+		err = applyPruneFrom(&mode, cobraStringValueOrDefault(f, PruneFromFlag.Name, ""), cfg.KeepExecutionProofs, f.Changed)
+	}
 	if err != nil {
 		utils.Fatalf(fmt.Sprintf("error while parsing mode: %v", err))
 	}

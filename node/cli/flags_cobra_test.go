@@ -37,6 +37,40 @@ func TestApplyFlagsForEthConfigCobra_Defaults(t *testing.T) {
 	require.False(t, cfg.ExperimentalBAL)
 }
 
+func TestPruneFromFlags(t *testing.T) {
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("prune.mode", "archive", "")
+	flags.String("prune.from", "", "")
+	flags.Bool("prune.include-commitment-history", true, "")
+	flags.String("prune.receipts.distance", "262144", "")
+	flags.Bool("prune.include-receipts", true, "")
+	require.NoError(t, flags.Set("prune.from", "18272986"))
+	cfg := &ethconfig.Config{}
+	ApplyFlagsForEthConfigCobra(flags, cfg)
+	require.Equal(t, "archive --prune.from=18272986 --prune.receipts.distance=262144", cfg.Prune.String())
+	for _, head := range []uint64{26_719_483, 45_000_000} {
+		for _, amount := range []prune.BlockAmount{cfg.Prune.History, cfg.Prune.Blocks, cfg.Prune.CommitmentHistory} {
+			require.Equal(t, uint64(18_272_986), amount.PruneTo(head))
+		}
+		require.Equal(t, head-262_144, cfg.Prune.Receipts.PruneTo(head))
+	}
+}
+
+func TestPruneFromRejectsInvalidSettings(t *testing.T) {
+	unset := func(string) bool { return false }
+	mode := prune.ArchiveMode
+	for _, value := range []string{"", "0", "-1", "1.5", "keep-all", "18446744073709551615"} {
+		require.Error(t, applyPruneFrom(&mode, value, true, unset), value)
+	}
+	require.Error(t, applyPruneFrom(&mode, "42", false, unset))
+	for _, name := range []string{"prune.distance", "prune.distance.blocks", "prune.commitment-history.distance"} {
+		require.Error(t, applyPruneFrom(&mode, "42", true, func(flag string) bool { return flag == name }))
+	}
+	require.Equal(t, prune.ArchiveMode, mode)
+	mode = prune.FullMode
+	require.Error(t, applyPruneFrom(&mode, "42", true, unset))
+}
+
 func TestApplyFlagsForEthConfigCobra_UsesProvidedFlags(t *testing.T) {
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags.String(PruneModeFlag.Name, PruneModeFlag.Value, PruneModeFlag.Usage)
