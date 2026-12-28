@@ -430,3 +430,23 @@ The test runs both trie variants over 35 synthetic blocks. A block-start contrac
 A final read verifies the stored value, commitment position and absence of further work. Separate cases reject a corrupted final receipt root with no sink callbacks and exercise a simulated Byzantium boundary where only the final 16 blocks qualify. An Amsterdam fixture checks that only a full execution delivers a proof when compared with three seeded mid-block resume points.
 
 These tests inject a block source and use a recording observer. They do not run the production stage loop, restart the process or recover the archive automatically. Byte-budget stops and coalesced commitment behavior need separate coverage. Production capture and retention settings are unchanged.
+
+## Stage 2E.12 byte limits and coalesced commitments
+
+```bash
+go test -race -count=3 -run '^TestCaptureByteBudget$' ./execution/stagedsync
+```
+
+The test executes 12 synthetic blocks with distinct state roots on both trie variants. It disables the loop block limit and buffers receipt metadata before dispatch in both the normal and constrained runs. The constrained run sets a one-byte budget and confirms that the buffered writes already exceed it. This makes the first stop independent of parallel write timing. The caller flushes and commits the stopped range, then resumes with the normal budget using the stored commitment and transaction index.
+
+In batch mode, a reorg depth of two places the changeset window at heights 10–12. The calculator verifies the combined updates through block 9 before switching to per-block commitments. It cannot provide proofs for every intermediate block from that combined calculation.
+
+| Commitment mode | Normal budget | First constrained run | Resumed run |
+| --- | --- | --- | --- |
+| Per block | 1–12 | 1 | 2–12 |
+| Batched | 9–12 | 1 | 9–12 |
+| Batched with BAL-driven commitment enabled | 9–12 | 2 | 9–12 |
+
+The table lists captured proof heights. In the last row, the execution loop allows one extra block to catch up. The fixture has no block access list sidecar, so this checks stop deferral only. The test also corrupts the block 9 state root, relinks the remaining headers and verifies that rejection suppresses all callbacks. Retrying the original range after rollback yields the expected proofs.
+
+A gap in proof heights can occur without capture overflow. Use the published checkpoint and canonical backfill to establish coverage. This fixture tests the byte-limit decision with a deliberately small budget. It does not measure resident memory, tune production settings or enable capture.

@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment/trie"
@@ -141,7 +143,61 @@ func TestCaptureExecutionLimits(t *testing.T) {
 	}
 }
 
+// Each cycle should capture every height from firstProof through to, unless
+// that set overflows the observer. Execution can start before firstProof.
+type captureCycle struct {
+	to, firstProof uint64
+	tinyBudget     bool
+	wrongRoot      uint64 // inject an invalid header and roll this cycle back
+}
+
+func TestCaptureByteBudget(t *testing.T) {
+	previousStop := dbg.StopAfterBlock
+	t.Cleanup(func() { dbg.StopAfterBlock = previousStop })
+	dbg.StopAfterBlock = 0
+	for _, variant := range []struct {
+		name string
+		v3   bool
+	}{{"legacy", false}, {"v3", true}} {
+		t.Run(variant.name, func(t *testing.T) {
+			setAheadFlags(t, false)
+			t.Cleanup(statecfg.SetCommitmentV3(variant.v3))
+			fx, blocks := captureLimitBlocks(t, 12)
+			// With a two-block reorg depth, changesets start at height 10.
+			// The coalesced prefix has a single verified root at height 9.
+			for _, tc := range []struct {
+				name       string
+				batch, bal bool
+				cycles     []captureCycle
+			}{
+				{"normal budget", true, false, []captureCycle{{to: 12, firstProof: 9}}},
+				{"normal budget with BAL flag", true, true, []captureCycle{{to: 12, firstProof: 9}}},
+				{"normal budget per block", false, false, []captureCycle{{to: 12, firstProof: 1}}},
+				{"reject and retry", true, false, []captureCycle{{wrongRoot: 9}, {to: 12, firstProof: 9}}},
+				{"coalesced", true, false, []captureCycle{{to: 1, firstProof: 1, tinyBudget: true}, {to: 12, firstProof: 9}}},
+				{"catch up without BAL sidecar", true, true, []captureCycle{{to: 2, firstProof: 2, tinyBudget: true}, {to: 12, firstProof: 9}}},
+				{"per block", false, false, []captureCycle{{to: 1, firstProof: 1, tinyBudget: true}, {to: 12, firstProof: 2}}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					dbg.BatchCommitments, dbg.BALDrivenCommitment = tc.batch, tc.bal
+					runCaptureCycles(t, fx, blocks, 0, tc.cycles)
+				})
+			}
+		})
+	}
+}
+
 func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, limit int) {
+	t.Helper()
+	var cycles []captureCycle
+	for from := uint64(1); from <= uint64(len(blocks)); from += uint64(limit) {
+		cycles = append(cycles, captureCycle{to: min(from+uint64(limit)-1, uint64(len(blocks))), firstProof: from})
+	}
+	runCaptureCycles(t, fx, blocks, uint(limit), cycles)
+}
+
+func runCaptureCycles(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, limit uint, cycles []captureCycle) {
+	t.Helper()
 	ctx := t.Context()
 	target := params.BeaconRootsAddress.Value()
 	key := dbutils.GenerateStoragePlainKey(target, common.Hash{})
@@ -161,10 +217,17 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 		return nil
 	}))
 	cfg := fx.executionConfig(t, db, datadir.New(t.TempDir()), blocks[0])
-	cfg.syncCfg.LoopBlockLimit = uint(limit)
+	cfg.syncCfg.LoopBlockLimit = limit
+	if dbg.BatchCommitments {
+		cfg.syncCfg.MaxReorgDepth = 2
+		cfg.syncCfg.KeepExecutionProofs = false
+		cfg.syncCfg.AlwaysGenerateChangesets = false
+	}
+	normalBudget := cfg.batchSize
 	end := uint64(len(blocks))
-	run := func(from, to uint64) {
+	run := func(from uint64, cycle captureCycle) {
 		t.Helper()
+		to := cycle.to
 		rw, err := db.BeginTemporalRw(ctx)
 		require.NoError(t, err)
 		defer rw.Rollback()
@@ -183,6 +246,17 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 		require.Equal(t, 2*end+1, maxTx)
 		require.Zero(t, offset)
 		domains.SetTxNum(input)
+		cfg.batchSize = normalBudget
+		if limit == 0 && from == 1 {
+			// Charge the receipt metadata for the preceding empty block before
+			// dispatch. The cut then cannot depend on apply goroutine timing.
+			var receipts rawtemporaldb.ReceiptWriter
+			require.NoError(t, receipts.AppendMetadata(domains.AsPutDel(rw), 0, 0, 0, lastTx))
+		}
+		if cycle.tinyBudget {
+			cfg.batchSize = 1
+			require.Greater(t, domains.Size(), cfg.batchSize.Bytes())
+		}
 		var captures []*accountCapture
 		var failures []error
 		cfg.capture = &accountObserver{address: target, receive: func(c *accountCapture, err error) {
@@ -195,8 +269,21 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 		}}
 		rng := execRange{blockNum: start, initialTxNum: lastTx, inputTxNum: input, maxBlockNum: end}
 		src := &multiBlockSource{blocks: blocks[start-1:], headers: headers}
+		if cycle.wrongRoot != 0 {
+			invalidateCaptureRoot(src, start, cycle.wrongRoot)
+		}
 		out, err := ExecV3(ctx, cfg, domains, rw, stages.ModeApplyingBlocks, true, "limit", rng, src, logger)
 		require.NoError(t, err)
+		if cycle.wrongRoot != 0 {
+			require.NotNil(t, out.verdict)
+			require.ErrorIs(t, out.verdict, ErrWrongTrieRoot)
+			require.Equal(t, cycle.wrongRoot, out.verdict.Number)
+			require.Equal(t, src.blocks[cycle.wrongRoot-start].Hash(), out.verdict.Hash)
+			require.Nil(t, out.exhausted)
+			require.Empty(t, captures)
+			require.Empty(t, failures)
+			return
+		}
 		require.Nil(t, out.verdict)
 		require.Equal(t, to, out.lastCommittedBlockNum)
 		if to < end {
@@ -206,15 +293,17 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 		} else {
 			require.Nil(t, out.exhausted)
 		}
-		if to-from+1 > captureCapacity {
+		require.GreaterOrEqual(t, cycle.firstProof, from)
+		require.LessOrEqual(t, cycle.firstProof, to)
+		if to-cycle.firstProof+1 > captureCapacity {
 			require.Empty(t, captures)
 			require.Len(t, failures, 1)
-			require.ErrorContains(t, failures[0], fmt.Sprintf("capture batch full at block %d", from+captureCapacity))
+			require.ErrorContains(t, failures[0], fmt.Sprintf("capture batch full at block %d", cycle.firstProof+captureCapacity))
 		} else {
 			require.Empty(t, failures)
-			require.Len(t, captures, int(to-from+1))
+			require.Len(t, captures, int(to-cycle.firstProof+1))
 			for i, c := range captures {
-				n := from + uint64(i)
+				n := cycle.firstProof + uint64(i)
 				b := blocks[n-1]
 				require.Equal(t, n, c.number)
 				require.Equal(t, b.Hash(), c.hash)
@@ -231,8 +320,12 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 		require.Equal(t, uint256.NewInt(to).Bytes(), value)
 		require.NoError(t, out.applyTx.Commit())
 	}
-	for from := uint64(1); from <= end; from += uint64(limit) {
-		run(from, min(from+uint64(limit)-1, end))
+	from := uint64(1)
+	for _, cycle := range cycles {
+		run(from, cycle)
+		if cycle.wrongRoot == 0 {
+			from = cycle.to + 1
+		}
 	}
 	ro, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
@@ -250,4 +343,20 @@ func runCaptureLimit(t *testing.T, fx *resumeBALFixture, blocks []*types.Block, 
 	_, maxTx, _, _, err := restoreTxNum(ctx, &cfg, ro, lastTx, end)
 	require.NoError(t, err)
 	require.Zero(t, maxTx)
+}
+
+func invalidateCaptureRoot(src *multiBlockSource, start, height uint64) {
+	// Keep the suffix parent-linked and the original range intact for retry.
+	src.blocks = slices.Clone(src.blocks)
+	src.headers = maps.Clone(src.headers)
+	for i := height - start; i < uint64(len(src.blocks)); i++ {
+		header := src.blocks[i].Header()
+		if header.Number.Uint64() == height {
+			header.Root[0] ^= 1
+		} else {
+			header.ParentHash = src.blocks[i-1].Hash()
+		}
+		src.blocks[i] = src.blocks[i].WithSeal(header)
+		src.headers[start+i] = src.blocks[i].Header()
+	}
 }
