@@ -30,20 +30,11 @@ type archiveFinality struct{ header vbkarchive.Header }
 func (archiveFinality) ChainId() hexutil.Uint64                      { return 1 }
 func (f archiveFinality) GetHeaderByNumber(string) vbkarchive.Header { return f.header }
 
-func TestGetProofArchive(t *testing.T) {
+// Give a historical header a synthetic head and disable native commitment history.
+func archiveProofChain(t *testing.T, h *types.Header) (*execmoduletester.ExecModuleTester, *types.Header, *types.Header) {
+	t.Helper()
 	ctx := t.Context()
-	var f struct {
-		Header vbkarchive.Header
-		Proof  accounts.AccProofResult
-		Slots  map[common.Hash]common.Hash
-	}
-	data, err := os.ReadFile("../../internal/vbkarchive/testdata/launch.json")
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(data, &f))
-	// Keep the real launch state root and use a synthetic chain around it.
-	n := uint64(f.Header.Number)
-	h := &types.Header{Number: *uint256.NewInt(n), ParentHash: f.Header.ParentHash, Root: f.Header.StateRoot}
-	f.Header.Hash = h.Hash()
+	n := h.Number.Uint64()
 	successor := types.CopyHeader(h)
 	successor.Number.SetUint64(n + 1)
 	successor.ParentHash = h.Hash()
@@ -73,6 +64,24 @@ func TestGetProofArchive(t *testing.T) {
 		}
 		return stages.SaveStageProgress(tx, stages.Execution, n+2)
 	}))
+	return m, successor, side
+}
+
+func TestGetProofArchive(t *testing.T) {
+	ctx := t.Context()
+	var f struct {
+		Header vbkarchive.Header
+		Proof  accounts.AccProofResult
+		Slots  map[common.Hash]common.Hash
+	}
+	data, err := os.ReadFile("../../internal/vbkarchive/testdata/launch.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &f))
+	// Keep the real launch state root and use a synthetic chain around it.
+	n := uint64(f.Header.Number)
+	h := &types.Header{Number: *uint256.NewInt(n), ParentHash: f.Header.ParentHash, Root: f.Header.StateRoot}
+	f.Header.Hash = h.Hash()
+	m, successor, side := archiveProofChain(t, h)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	addr := f.Proof.Address
 	number := bnhPtr(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)))

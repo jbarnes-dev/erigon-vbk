@@ -355,3 +355,28 @@ The handler validates parameters, resolves an executed canonical block and enfor
 Latest blocks, other accounts, unsupported networks, absent or stale finality, heights above finality and unpublished heights use Erigon's native path on the original transaction. Native pruning errors retain code 4444. Inconsistent requested headers and published archive conflicts fail without returning a partial result. There is no nested RPC call.
 
 The local MDBX fixture combines mainnet genesis and the recorded launch state root with synthetic headers. It checks in-process JSON-RPC encoding, native latest proof parity and an open read transaction across a canonical change. This does not establish remote KV consistency. Before remote use, pin initial block resolution and finalized forkchoice reads to the same view across cursor renewal. Live Keeper routing and production activation remain untested.
+
+## Stage 2E.8 offline Keeper export replay
+
+This opt-in test runs the actual VerusBridgeKeeper `getExports` with a recorded mainnet request ending at block 18475023. It requires Node 20 or newer, a trusted Keeper checkout with its dependencies installed and a **stopped disposable pilot** containing that height. Tested with Node 24.24.0 and Keeper b2a8541. The harness executes code from the supplied checkout. It substitutes in-memory caches and configuration, and requires no credentials.
+
+To prepare a new pilot, use the trusted mainnet endpoint and binary from the earlier example. Skip this step if you already have a stopped pilot.
+
+```bash
+pilot=$(mktemp -d)
+"$bin" -db "$pilot" -rpc "$rpc" backfill 18475023 18475023
+```
+
+Run from the fork root with absolute paths. The replay itself is offline.
+
+```bash
+VBK_KEEPER_DIR=/absolute/path/to/VerusBridgeKeeper \
+VBK_KEEPER_PILOT="$pilot" \
+go test -v -count=1 -run '^TestGetProofKeeper$' ./rpc/jsonrpc
+```
+
+Both variables unset skips the test. The test copies the pilot data file to a temporary directory, injects a single simulated checkpoint into the copy and reopens it read-only. Never point the test at a live writer. The fixture in `rpc/jsonrpc/testdata/keeper.json` includes the full historical header, contract call responses and both reference proofs. The test checks the header hash and uses synthetic successors and forkchoice with native commitment history disabled.
+
+Keeper receives recorded responses for connectivity, block and contract queries. The test passes Web3 proof requests through child process pipes into Erigon's HTTP handler using Go's HTTP test recorder. It checks request order, address, selector, full-width slots, response IDs and complete proofs, including values. With the archive detached for just the second request, Keeper must return the native pruning failure without a partial export. With the archive attached for both, fresh Keeper output must match both recorded exports, including 5934 and 5722 serialized proof bytes. A fixed digest also checks the baseline output.
+
+This covers one historical request through the private handler. It does not demonstrate a contiguous backfill, network transport, live contract reads, remote KV consistency or acceptance by verusd. Keep production routing and retention unchanged.
