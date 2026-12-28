@@ -161,42 +161,9 @@ func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) 
 	if err != nil {
 		return n, err
 	}
-	if tip.Number < last.Number {
-		return n, errors.New("finality regressed")
-	}
-	if n != 0 {
-		current, lookupErr := getHeader(ctx, client, n)
-		if lookupErr != nil {
-			return n, lookupErr
-		}
-		if current != last || (tip.Number == last.Number && tip != last) {
-			return n, errors.New("finalized checkpoint conflict")
-		}
-	}
-	// Validate the full link to finality before publishing even one height.
-	// Limit the RPC work when a fresh archive needs historical backfill.
-	next := max(n+1, uint64(launchHeight))
-	if uint64(tip.Number)-max(n, uint64(launchHeight-1)) > 4096 {
-		return n, errors.New("finality gap exceeds 4096 blocks, backfill required")
-	}
-	parent := tip.ParentHash
-	path := []Header{tip}
-	for height := uint64(tip.Number); height > next; height-- {
-		h, lookupErr := getHeader(ctx, client, height-1)
-		if lookupErr != nil {
-			return n, lookupErr
-		}
-		if h.Hash != parent {
-			return n, fmt.Errorf("canonical header conflict at %d", height-1)
-		}
-		path = append(path, h)
-		parent = h.ParentHash
-	}
-	if n == uint64(tip.Number) {
-		return n, nil
-	}
-	if n != 0 && parent != last.Hash {
-		return n, errors.New("canonical parent conflict")
+	path, err := finalityPath(ctx, client, last, tip)
+	if err != nil {
+		return n, err
 	}
 	for i := len(path) - 1; i >= 0 && limit > 0; i-- {
 		h := path[i]
@@ -207,6 +174,48 @@ func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) 
 		limit--
 	}
 	return n, nil
+}
+
+func finalityPath(ctx context.Context, client *rpc.Client, last, tip Header) ([]Header, error) {
+	n := uint64(last.Number)
+	if tip.Number < last.Number {
+		return nil, errors.New("finality regressed")
+	}
+	if n != 0 {
+		current, lookupErr := getHeader(ctx, client, n)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if current != last || (tip.Number == last.Number && tip != last) {
+			return nil, errors.New("finalized checkpoint conflict")
+		}
+	}
+	// Validate the full link to finality before publishing even one height.
+	// Limit the RPC work when a fresh archive needs historical backfill.
+	next := max(n+1, uint64(launchHeight))
+	if uint64(tip.Number)-max(n, uint64(launchHeight-1)) > 4096 {
+		return nil, errors.New("finality gap exceeds 4096 blocks, backfill required")
+	}
+	parent := tip.ParentHash
+	path := []Header{tip}
+	for height := uint64(tip.Number); height > next; height-- {
+		h, lookupErr := getHeader(ctx, client, height-1)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if h.Hash != parent {
+			return nil, fmt.Errorf("canonical header conflict at %d", height-1)
+		}
+		path = append(path, h)
+		parent = h.ParentHash
+	}
+	if n == uint64(tip.Number) {
+		return nil, nil
+	}
+	if n != 0 && parent != last.Hash {
+		return nil, errors.New("canonical parent conflict")
+	}
+	return path, nil
 }
 
 func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
@@ -225,14 +234,8 @@ func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
 			saved = true
 			return nil
 		}
-		data, err := tx.GetOne(pending, candidateKey(h))
-		if err != nil {
-			return err
-		}
-		if data == nil {
-			return ErrCaptureGap
-		}
-		return json.Unmarshal(data, &queued)
+		queued, err = readCandidate(tx, h)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -306,4 +309,17 @@ func checkInventory(tx kv.Tx, r *record) error {
 	}
 	_, err = nodeReader(tx)(r.Proof.StorageHash[:])
 	return err
+}
+
+func readCandidate(tx kv.Tx, h Header) (candidate, error) {
+	var queued candidate
+	data, err := tx.GetOne(pending, candidateKey(h))
+	if err != nil {
+		return queued, err
+	}
+	if data == nil {
+		return queued, ErrCaptureGap
+	}
+	err = json.Unmarshal(data, &queued)
+	return queued, err
 }

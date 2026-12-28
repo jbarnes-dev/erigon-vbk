@@ -13,61 +13,59 @@ import (
 // supplied canonical header at the same height. The caller establishes finality.
 // Run on the archive writer after execution releases the block.
 func IngestFinalized(ctx context.Context, db kv.RwDB, finalized, candidate Header, proof *accounts.AccProofResult, words map[common.Hash]common.Hash) error {
-	if candidate != finalized || candidate.ParentHash == (common.Hash{}) {
-		return errors.New("capture does not match finalized header")
-	}
-	if proof == nil {
-		return errors.New("missing captured proof")
-	}
-	if err := checkAccount(candidate, proof); err != nil {
-		return err
-	}
-	n := uint64(candidate.Number)
-	var previous *record
-	var known bool
-	err := db.View(ctx, func(tx kv.Tx) error {
-		if n > launchHeight {
-			parent, err := load(tx, n-1)
-			if err != nil {
-				return err
-			}
-			if parent == nil || parent.Header.Hash != candidate.ParentHash {
-				return errors.New("missing or conflicting archive parent")
-			}
-			ok, versionErr := knownVersion(tx, parent.Proof.StorageHash)
-			if versionErr != nil {
-				return versionErr
-			}
-			if !ok {
-				return errors.New("missing parent storage inventory")
-			}
-			previous = parent
-		}
-		var err error
-		known, err = knownVersion(tx, proof.StorageHash)
-		return err
-	})
-	if err != nil {
-		return err
-	}
 	var batch map[common.Hash][]byte
-	switch {
-	case known:
-		// The verified account already points to an archived storage version.
-	case hasDeletion(words):
-		return errors.New("deletion requires full storage inventory")
-	case previous == nil:
-		// Only the deployment block may bootstrap from captured words.
-		batch, err = storageNodes(proof.StorageHash, words)
-	case len(words) == 0:
-		return errors.New("missing storage writes for unknown root")
-	default:
-		batch, err = updateBatch(ctx, db, previous.Proof.StorageHash, proof.StorageHash, words)
-	}
-	if err != nil {
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		var err error
+		batch, err = prepareCapture(tx, finalized, candidate, proof, words)
+		return err
+	}); err != nil {
 		return err
 	}
 	return save(ctx, db, candidate, *proof, batch)
+}
+
+func prepareCapture(tx kv.Tx, finalized, candidate Header, proof *accounts.AccProofResult, words map[common.Hash]common.Hash) (map[common.Hash][]byte, error) {
+	if candidate != finalized || candidate.ParentHash == (common.Hash{}) {
+		return nil, errors.New("capture does not match finalized header")
+	}
+	if proof == nil {
+		return nil, errors.New("missing captured proof")
+	}
+	if err := checkAccount(candidate, proof); err != nil {
+		return nil, err
+	}
+	n := uint64(candidate.Number)
+	var previous *record
+	if n > launchHeight {
+		parent, err := load(tx, n-1)
+		if err != nil {
+			return nil, err
+		}
+		if parent == nil || parent.Header.Hash != candidate.ParentHash {
+			return nil, errors.New("missing or conflicting archive parent")
+		}
+		if pathErr := checkInventory(tx, parent); pathErr != nil {
+			return nil, pathErr
+		}
+		previous = parent
+	}
+	known, err := knownVersion(tx, proof.StorageHash)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case known:
+		_, err = nodeReader(tx)(proof.StorageHash[:])
+		return nil, err
+	case hasDeletion(words):
+		return nil, errors.New("deletion requires full storage inventory")
+	case previous == nil:
+		return storageNodes(proof.StorageHash, words)
+	case len(words) == 0:
+		return nil, errors.New("missing storage writes for unknown root")
+	default:
+		return applyUpdates(nodeReader(tx), previous.Proof.StorageHash, proof.StorageHash, words)
+	}
 }
 
 // RepairInventory checks a complete inventory against a trusted finalized

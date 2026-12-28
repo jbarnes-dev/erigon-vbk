@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -20,9 +21,18 @@ func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
+	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for health or shadow")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | health MAX_LAG | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+	}
+	if flag.Arg(0) == "health" || flag.Arg(0) == "shadow" {
+		if *timeout <= 0 {
+			return errors.New("expected positive monitor timeout")
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		return monitor(checkCtx, *path, *url, flag.Args())
 	}
 	db, err := vbkarchive.Open(ctx, *path)
 	if err != nil {
@@ -77,11 +87,9 @@ func run(ctx context.Context) error {
 		}
 		return vbkarchive.Backfill(ctx, db, *url, n, end, *incremental)
 	case "proof":
-		keys := make([]common.Hash, flag.NArg()-2)
-		for i, arg := range flag.Args()[2:] {
-			if err := keys[i].UnmarshalText([]byte(arg)); err != nil {
-				return err
-			}
+		keys, parseErr := parseKeys(flag.Args()[2:])
+		if parseErr != nil {
+			return parseErr
 		}
 		p, err := vbkarchive.Prove(ctx, db, n, keys)
 		if err != nil {
@@ -89,8 +97,57 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, bootstrap, recover, advance, backfill or proof")
+		return errors.New("expected stats, health, shadow, bootstrap, recover, advance, backfill or proof")
 	}
+}
+
+func parseKeys(args []string) ([]common.Hash, error) {
+	keys := make([]common.Hash, len(args))
+	for i, arg := range args {
+		if err := keys[i].UnmarshalText([]byte(arg)); err != nil {
+			return nil, err
+		}
+	}
+	return keys, nil
+}
+
+func monitor(ctx context.Context, path, url string, args []string) error {
+	if (args[0] == "health" && len(args) != 2) || (args[0] == "shadow" && len(args) < 3) {
+		return errors.New("expected health MAX_LAG or shadow FIRST LAST [0xWORD ...]")
+	}
+	n, err := strconv.ParseUint(args[1], 10, 64)
+	if err != nil {
+		return err
+	}
+	db, err := vbkarchive.OpenReadOnly(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	client, err := rpc.DialHTTP(url, log.New())
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if args[0] == "health" {
+		status, healthErr := vbkarchive.Health(ctx, db, client, n)
+		if healthErr != nil {
+			return healthErr
+		}
+		return json.NewEncoder(os.Stdout).Encode(status)
+	}
+	end, err := strconv.ParseUint(args[2], 10, 64)
+	if err != nil {
+		return err
+	}
+	keys, err := parseKeys(args[3:])
+	if err != nil {
+		return err
+	}
+	if compareErr := vbkarchive.Shadow(ctx, db, client, n, end, keys); compareErr != nil {
+		return compareErr
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]uint64{"first": n, "last": end, "accounts": end - n + 1, "slots": (end - n + 1) * uint64(len(keys))})
 }
 
 func main() {

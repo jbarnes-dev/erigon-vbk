@@ -48,11 +48,19 @@ type record struct {
 }
 
 func Open(ctx context.Context, path string) (kv.RwDB, error) {
+	return archiveOptions(path).Open(ctx)
+}
+
+func OpenReadOnly(ctx context.Context, path string) (kv.RoDB, error) {
+	return archiveOptions(path).Readonly(true).Accede(true).Open(ctx)
+}
+
+func archiveOptions(path string) mdbx.MdbxOpts {
 	return mdbx.New(dbcfg.TemporaryDB, log.New()).Durable().Path(filepath.Join(path, "vbk-mainnet-v1")).
 		GrowthStep(16 * datasize.MB).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 			return kv.TableCfg{nodes: {}, heights: {}, versions: {}, pending: {}, progress: {}}
-		}).Open(ctx)
+		})
 }
 
 func load(tx kv.Tx, height uint64) (*record, error) {
@@ -100,23 +108,31 @@ func storageNodes(root common.Hash, slots map[common.Hash]common.Hash) (map[comm
 	return out, nil
 }
 
+func checkNeighbors(tx kv.Tx, h Header) error {
+	n := uint64(h.Number)
+	for _, at := range []uint64{n - 1, n, n + 1} {
+		r, err := load(tx, at)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			continue
+		}
+		if (at < n && r.Header.Hash != h.ParentHash) || (at == n && r.Header != h) || (at > n && r.Header.ParentHash != h.Hash) {
+			return fmt.Errorf("header conflict with archived block %d", at)
+		}
+	}
+	return nil
+}
+
 func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, batch map[common.Hash][]byte) error {
 	if err := checkAccount(h, &p); err != nil {
 		return err
 	}
 	return db.Update(ctx, func(tx kv.RwTx) error {
 		n := uint64(h.Number)
-		for _, at := range []uint64{n - 1, n, n + 1} {
-			r, err := load(tx, at)
-			if err != nil {
-				return err
-			}
-			if r == nil {
-				continue
-			}
-			if (at < n && r.Header.Hash != h.ParentHash) || (at == n && r.Header != h) || (at > n && r.Header.ParentHash != h.Hash) {
-				return fmt.Errorf("header conflict with archived block %d", at)
-			}
+		if err := checkNeighbors(tx, h); err != nil {
+			return err
 		}
 		if batch == nil {
 			ok, err := knownVersion(tx, p.StorageHash)
@@ -198,30 +214,9 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 		if err != nil {
 			return err
 		}
-		read := nodeReader(tx)
 		checkingStorage = true
-		p.StorageProof = make([]accounts.StorProofResult, 0, len(keys))
-		for _, key := range keys {
-			hash := crypto.Keccak256Hash(key[:])
-			path, value, err := witness.ProofFromReader(read, p.StorageHash[:], hash[:])
-			if err != nil {
-				return err
-			}
-			var word []byte
-			if value != nil {
-				if err := rlp.DecodeBytes(value, &word); err != nil {
-					return err
-				}
-			}
-			v := new(uint256.Int).SetBytes(word)
-			s := accounts.StorProofResult{Key: key.Hex(), Value: (*hexutil.U256)(v), Proof: make([]hexutil.Bytes, 0, len(path))}
-			for _, node := range path {
-				s.Proof = append(s.Proof, node)
-			}
-			if err := trie.VerifyStorageProof(p.StorageHash, s); err != nil {
-				return err
-			}
-			p.StorageProof = append(p.StorageProof, s)
+		if pathErr := addStorageProofs(tx, &p, keys); pathErr != nil {
+			return pathErr
 		}
 		checkingStorage = false
 		return nil
@@ -244,6 +239,35 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 		return accounts.AccProofResult{}, errors.Join(err, markErr)
 	}
 	return p, err
+}
+
+func addStorageProofs(tx kv.Tx, p *accounts.AccProofResult, keys []common.Hash) error {
+	read := nodeReader(tx)
+
+	p.StorageProof = make([]accounts.StorProofResult, 0, len(keys))
+	for _, key := range keys {
+		hash := crypto.Keccak256Hash(key[:])
+		path, value, err := witness.ProofFromReader(read, p.StorageHash[:], hash[:])
+		if err != nil {
+			return err
+		}
+		var word []byte
+		if value != nil {
+			if err := rlp.DecodeBytes(value, &word); err != nil {
+				return err
+			}
+		}
+		v := new(uint256.Int).SetBytes(word)
+		s := accounts.StorProofResult{Key: key.Hex(), Value: (*hexutil.U256)(v), Proof: make([]hexutil.Bytes, 0, len(path))}
+		for _, node := range path {
+			s.Proof = append(s.Proof, node)
+		}
+		if err := trie.VerifyStorageProof(p.StorageHash, s); err != nil {
+			return err
+		}
+		p.StorageProof = append(p.StorageProof, s)
+	}
+	return nil
 }
 
 func knownVersion(tx kv.Tx, root common.Hash) (bool, error) {

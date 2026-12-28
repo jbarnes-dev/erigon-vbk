@@ -245,3 +245,38 @@ Example for a prepared archive with pending candidates and complete historical b
 ```
 
 Check the result after each invocation. Recovery can retire older candidates permanently. Use the scratch database only.
+
+## Stage 2E.2 read-only monitoring and proof comparison
+
+Use `health MAX_LAG` and `shadow FIRST LAST [0xWORD ...]` with an existing pilot archive. Both commands open MDBX read-only and can run in another process alongside the writer. Neither creates an archive, publishes checkpoints, repairs paths, quarantines versions or changes RPC responses. Both use trusted mainnet RPC, print one JSON result on success and exit nonzero on failure. Capture stderr separately for diagnostics. The default deadline is two minutes per invocation. Set `-timeout` before the command to override it.
+
+### Check checkpoint lag and the next block
+
+```bash
+bin=./build/bin/vbk-archive
+rpc=http://192.168.1.88:8545
+"$bin" -db "$dir" -rpc "$rpc" -timeout 30s health 64
+```
+
+Set `dir` to the archive parent directory. The example allows up to 64 blocks between the published checkpoint and the trusted finalized header. Choose the tolerance for the deployment. Zero requires an exact match.
+
+On success, `checkpoint` and `finalized` are block numbers, `lag` is their difference and `pending` counts durable candidates including competing forks. For periodic checks, alert on a nonzero exit or a missed check. No scheduler or alert delivery is installed.
+
+- A fresh backfill without a published checkpoint, an active bootstrap, a full queue, a finality regression or conflict, and excessive lag fail the check. The 4096-block advancement limit still applies. A checkpoint change during RPC lookups requires a retry.
+- The check verifies the checkpoint account path, inventory marker and storage root. For a positive lag it checks all outstanding parent links and preflights the next canonical height, including saved-height recovery or queued storage replay. It does not commit the result. Later gaps, damaged descendants and write failures may still prevent progress.
+- This reports a database snapshot. It cannot detect an in-memory worker failure before it affects durable coverage, prove the producer is running, or identify a stalled upstream finalized tip. Check the producer and the source separately.
+
+### Compare a historical range
+
+A sample from the historical pilot uses the delegator export at start height 18474601 and proof block 18475023.
+
+```bash
+slot=$(printf '0x%064x' 5)
+export_key=0x6a711c282d4e86c0baa22902fef072bbdbefc14dbc561c3514748deb19940406
+"$bin" -db "$dir" -rpc "$rpc" shadow 18475023 18475023 "$export_key"
+"$bin" -db "$dir" -rpc "$rpc" -timeout 5m shadow 18474966 18475093 "$slot" "$export_key"
+```
+
+Use 1–128 consecutive finalized heights at or after deployment and up to 64 full 32-byte slot keys. Omit keys for account-only checks. The result reports `first`, `last`, `accounts` and total `slots` compared. Shadow stops at the first failure.
+
+For each height, the command compares the archived header to the numbered source header, verifies local proof paths and reads the source header again after eth_getProof. Adjacent sampled headers must link. The returned proof fields must agree, including values, key order and ordered proof nodes. Address case is ignored. An individual backfill range can pass even if health fails. This checks only requested paths and does not run the Keeper serializer or establish uninterrupted history. A damaged path requires separate investigation and repair.

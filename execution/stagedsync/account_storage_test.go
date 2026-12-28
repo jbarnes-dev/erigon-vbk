@@ -298,6 +298,9 @@ func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*a
 				}
 			}
 			last, err := vbkarchive.Advance(ctx, db, client, 4)
+			_, healthErr := vbkarchive.Health(ctx, db, client, 4)
+			require.Error(t, healthErr)
+			require.ErrorContains(t, err, healthErr.Error())
 			if tamper {
 				require.Error(t, err)
 				require.Equal(t, uint64(headers[0].Number), last)
@@ -305,6 +308,8 @@ func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*a
 				require.ErrorContains(t, err, "deletion")
 				require.Equal(t, uint64(headers[1].Number), last)
 				require.NoError(t, vbkarchive.RepairInventory(ctx, db, headers[2], captures[2].proof, occupiedSlots(2)))
+				_, healthErr = vbkarchive.Health(ctx, db, client, 4)
+				require.NoError(t, healthErr)
 				last, err = vbkarchive.Advance(ctx, db, client, 4)
 				require.NoError(t, err)
 				require.Equal(t, uint64(headers[3].Number), last)
