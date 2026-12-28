@@ -30,8 +30,19 @@ import (
 
 // ProofFromNodes returns the proof for key (keybytes) and its leaf value, which is nil when key is absent.
 func ProofFromNodes(byHash map[string][]byte, root, key []byte) (proof [][]byte, value []byte, err error) {
-	enc, ok := byHash[string(root)]
-	if !ok {
+	return ProofFromReader(func(hash []byte) ([]byte, error) {
+		return byHash[string(hash)], nil
+	}, root, key)
+}
+
+// ProofFromReader loads only the nodes on the requested path. The reader
+// returns nil for missing nodes and keeps the bytes valid for the caller.
+func ProofFromReader(read func([]byte) ([]byte, error), root, key []byte) (proof [][]byte, value []byte, err error) {
+	enc, err := read(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if enc == nil {
 		if common.BytesToHash(root) == empty.RootHash { // an empty trie proves absence with no nodes at all
 			return nil, nil, nil
 		}
@@ -74,7 +85,7 @@ func ProofFromNodes(byHash map[string][]byte, root, key []byte) (proof [][]byte,
 				value, _, err = rlp.SplitString(rest)
 				return proof, value, err
 			}
-			if enc, err = childNode(byHash, rest); err != nil {
+			if enc, err = childNode(read, rest); err != nil {
 				return nil, nil, err
 			}
 		case 17:
@@ -88,7 +99,7 @@ func ProofFromNodes(byHash map[string][]byte, root, key []byte) (proof [][]byte,
 				}
 			}
 			path = path[1:]
-			if enc, err = childNode(byHash, rest); err != nil {
+			if enc, err = childNode(read, rest); err != nil {
 				return nil, nil, err
 			}
 		default:
@@ -98,7 +109,7 @@ func ProofFromNodes(byHash map[string][]byte, root, key []byte) (proof [][]byte,
 	return proof, nil, nil
 }
 
-func childNode(byHash map[string][]byte, buf []byte) ([]byte, error) {
+func childNode(read func([]byte) ([]byte, error), buf []byte) ([]byte, error) {
 	kind, val, rest, err := rlp.Split(buf)
 	switch {
 	case err != nil:
@@ -108,8 +119,11 @@ func childNode(byHash map[string][]byte, buf []byte) ([]byte, error) {
 	case len(val) == 0:
 		return nil, nil
 	case len(val) == 32:
-		enc, ok := byHash[string(val)]
-		if !ok {
+		enc, err := read(val)
+		if err != nil {
+			return nil, err
+		}
+		if enc == nil {
 			return nil, fmt.Errorf("proof node %x absent", val)
 		}
 		return enc, nil
