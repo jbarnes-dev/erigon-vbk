@@ -194,6 +194,16 @@ func checkCapturedArchive(t *testing.T, headers []vbkarchive.Header, captures []
 	db, err := vbkarchive.Open(ctx, path)
 	require.NoError(t, err)
 	defer db.Close()
+	client := captureClient(t, headers)
+	status, err := vbkarchive.Bootstrap(ctx, db, client, 2)
+	require.NoError(t, err)
+	require.Zero(t, status.Finalized)
+	status, err = vbkarchive.Bootstrap(ctx, db, client, uint64(len(headers)))
+	require.NoError(t, err)
+	require.Equal(t, uint64(headers[len(headers)-2].Number), status.Finalized)
+	last, err := vbkarchive.Advance(ctx, db, client, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(headers[len(headers)-1].Number), last)
 	checkQueuedStorage(t, headers[:4], captures[:4])
 	keys := captureKeys()
 	for i, h := range headers {
@@ -235,13 +245,19 @@ func (c captureChain) GetHeaderByNumber(tag string) vbkarchive.Header {
 	return vbkarchive.Header{}
 }
 
-func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture) {
-	ctx := t.Context()
+func captureClient(t *testing.T, headers []vbkarchive.Header) *rpc.Client {
+	t.Helper()
 	server := rpc.NewServer(1, false, false, false, log.New(), 0)
-	defer server.Stop()
+	t.Cleanup(server.Stop)
 	require.NoError(t, server.RegisterName("eth", captureChain(headers)))
 	client := rpc.DialInProc(server, log.New())
-	defer client.Close()
+	t.Cleanup(client.Close)
+	return client
+}
+
+func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture) {
+	ctx := t.Context()
+	client := captureClient(t, headers)
 	for _, tamper := range []bool{false, true} {
 		path := t.TempDir()
 		func() {

@@ -91,25 +91,29 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var err error
 		old, err = load(tx, n)
-		if err == nil && old != nil {
-			data, readErr := tx.GetOne(versions, old.Proof.StorageHash[:])
-			healthy = len(data) == 1 && data[0] == 1
-			return readErr
+		if err != nil || old == nil {
+			return err
 		}
+		if old.Header != h {
+			return errors.New("stored header differs from source")
+		}
+		data, err := tx.GetOne(versions, old.Proof.StorageHash[:])
+		if err != nil || len(data) != 1 || data[0] != 1 {
+			return err
+		}
+		if _, err = accountProof(tx, old); err == nil {
+			_, err = nodeReader(tx)(old.Proof.StorageHash[:])
+		}
+		if _, damaged := errors.AsType[*damagedNode](err); damaged {
+			return nil
+		}
+		healthy = err == nil
 		return err
 	}); err != nil {
 		return err
 	}
-	if old != nil {
-		if old.Header != h {
-			return errors.New("stored header differs from source")
-		}
-		if healthy {
-			_, proofErr := Prove(ctx, db, n, nil)
-			if _, damaged := errors.AsType[*damagedNode](proofErr); !damaged {
-				return proofErr
-			}
-		}
+	if healthy {
+		return nil
 	}
 	var p accounts.AccProofResult
 	if err := c.CallContext(ctx, &p, "eth_getProof", delegator, []string{}, hexutil.EncodeUint64(n)); err != nil {

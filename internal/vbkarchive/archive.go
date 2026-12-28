@@ -166,6 +166,23 @@ func nodeReader(tx kv.Tx) func([]byte) ([]byte, error) {
 	}
 }
 
+func accountProof(tx kv.Tx, r *record) (accounts.AccProofResult, error) {
+	read := nodeReader(tx)
+	p := r.Proof
+	accountKey := crypto.Keccak256Hash(delegator[:])
+	path, _, err := witness.ProofFromReader(read, r.Header.StateRoot[:], accountKey[:])
+	if err != nil {
+		return accounts.AccProofResult{}, err
+	}
+	for _, node := range path {
+		p.AccountProof = append(p.AccountProof, node)
+	}
+	if err := checkAccount(r.Header, &p); err != nil {
+		return accounts.AccProofResult{}, err
+	}
+	return p, nil
+}
+
 func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
 	var p accounts.AccProofResult
 	var checkingStorage bool
@@ -177,19 +194,11 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 		if r == nil {
 			return fmt.Errorf("block %d is not archived", height)
 		}
-		read := nodeReader(tx)
-		p = r.Proof
-		accountKey := crypto.Keccak256Hash(delegator[:])
-		path, _, err := witness.ProofFromReader(read, r.Header.StateRoot[:], accountKey[:])
+		p, err = accountProof(tx, r)
 		if err != nil {
 			return err
 		}
-		for _, node := range path {
-			p.AccountProof = append(p.AccountProof, node)
-		}
-		if err := checkAccount(r.Header, &p); err != nil {
-			return err
-		}
+		read := nodeReader(tx)
 		checkingStorage = true
 		p.StorageProof = make([]accounts.StorProofResult, 0, len(keys))
 		for _, key := range keys {
@@ -226,6 +235,9 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 			_, readErr := nodeReader(tx)(damaged.hash[:])
 			if !errors.As(readErr, &damaged) {
 				return readErr
+			}
+			if deleteErr := tx.Delete(progress, bootstrapKey); deleteErr != nil {
+				return deleteErr
 			}
 			return tx.Put(versions, p.StorageHash[:], []byte{0})
 		})

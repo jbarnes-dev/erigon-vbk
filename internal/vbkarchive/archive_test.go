@@ -233,6 +233,8 @@ func TestFinalizedBackfill(t *testing.T) {
 	require.NoError(t, backfill(ctx, db, c, n, n, true))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, h.StateRoot[:]) }))
 	require.NoError(t, backfill(ctx, db, c, n, n, true))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, p.StorageHash[:]) }))
+	require.NoError(t, backfill(ctx, db, c, n, n, true))
 	got, err := Prove(ctx, db, n, []common.Hash{key})
 	require.NoError(t, err)
 	require.Equal(t, "0x1", got.StorageProof[0].Value.String())

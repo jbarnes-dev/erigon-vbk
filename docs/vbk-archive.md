@@ -50,7 +50,7 @@ Expect no differences and values 0x1, 0x6, 0x6, 0x8, 0x9. These are registry len
 ## Coverage and cost
 
 * The target is the mainnet delegator 0x71518580f36FeCEFfE0721F06bA4703218cD7F63. Complete delegator storage includes new mappings without flags. Direct token accounts and vaults need independent coverage if Keeper requests those proofs.
-* Backfill uses an inclusive interval and requires a finalized successor. It trusts the source for canonical headers and finality. A known height is skipped after comparing the source header. A changed header or inconsistent neighbor stops capture. No automated unwind.
+* Backfill uses an inclusive interval and requires a finalized successor. It trusts the source for canonical headers and finality. A known height is skipped after checking the source header, account proof, storage marker and storage root node. A changed header or inconsistent neighbor stops capture. No automated unwind.
 * A new height requires an account proof against the state root. Each unseen storage root requires a complete debug_storageRangeAt scan at the successor's transaction index zero, up to 128 pages of 1,024 slots. The local trie must match the authenticated storage root. This is an expensive pilot. Avoid a chain-wide run.
 * Each height commits its header, account fields, new root marker and shared hash-keyed nodes in one durable MDBX transaction. The offline reader trusts local header anchors, checks node hashes and verifies the reconstructed proofs. Missing heights fail. There is no background ingestion, RPC service or pruning integration.
 
@@ -189,4 +189,27 @@ The span is capped at 4096 blocks. Historical backfill alone does not initialize
 
 Prove requires a writable archive. If a storage node is missing or corrupt, Prove checks it again in the write transaction before quarantining the shared storage version. A database read error alone does not trigger quarantine. Incremental replay rejects a quarantined parent. Recovery verifies the saved account proof and checks the storage marker and root node before committing the checkpoint and clearing candidates. These checks cover the paths read. They do not audit every branch.
 
-To repair a quarantined version or a missing or corrupt account node, rerun `backfill HEIGHT HEIGHT` at the affected archived height with a finalized successor. Retry the failed proof before advancing. For a deletion that stopped ingestion, backfill the missing height without `-incremental`. The Go API also accepts a complete inventory through RepairInventory and verifies it against the expected root. Stop on header conflicts. No node pruning settings or public RPC behavior change.
+To repair a quarantined version or a missing or corrupt account or storage root node, rerun `backfill HEIGHT HEIGHT` at the affected archived height with a finalized successor. Retry the failed proof before advancing. For a deletion that stopped ingestion, backfill the missing height without `-incremental`. The Go API also accepts a complete inventory through RepairInventory and verifies it against the expected root. Stop on header conflicts. No node pruning settings or public RPC behavior change.
+
+## Stage 2D.4 offline bootstrap
+
+Use `bootstrap LIMIT` on a disposable archive with a single writer, capture disabled and an empty Pending table. The command reads trusted mainnet RPC headers and verifies existing archive records. It never fetches missing proofs or consumes queued candidates. Keep the production node's full commitment history.
+
+For a small restart test, use a fresh scratch directory and the same trusted RPC as above.
+
+```bash
+dir=$(mktemp -d)
+bin=./build/bin/vbk-archive
+"$bin" -db "$dir" -rpc "$rpc" backfill 18272987 18272990
+"$bin" -db "$dir" -rpc "$rpc" bootstrap 2
+"$bin" -db "$dir" -rpc "$rpc" bootstrap 2
+```
+
+The two successful calls should report `verified` heights 18272988 and 18272990. Both report `finalized` zero on current mainnet. A third call fails on the first missing height. The pilot covers only four heights.
+
+- The first successful batch pins the trusted finalized header. Its parent height is `target`, so every scanned height has a finalized successor. The first scan starts at deployment (18272987) or just after the last published checkpoint.
+- Each call checks up to LIMIT new consecutive records (1–4096), with a numbered RPC header per height. It checks the full header fields stored by the archive, parent links, the delegator account path, storage version marker and root node. A readable root does not guarantee every descendant is present. A keyed proof that detects damage quarantines the version and discards partial scan progress.
+- A successful partial batch stores `verified` and the pinned header together. Resume with the same command. The source must still report the same numbered anchor even if finality has advanced. Failed batches leave the previous cursor intact. Fill missing heights with backfill and retry. Investigate header conflicts before proceeding.
+- Only when the last verified hash matches the pinned successor's parent does the transaction publish `finalized` and clear the scan. This is an archive checkpoint, independent of Erigon RPC coverage. If the tip has moved more than 4096 blocks ahead, backfill and bootstrap another span. Otherwise use `advance LIMIT` with canonical captures or saved heights. Successful advancement invalidates any partial scan.
+
+Keep producers stopped until bootstrap completes. Even a future queued candidate blocks this offline workflow. There is no automatic queue drain or reset. Do not delete records to bypass a conflict. A full deployment-to-tip scan requires millions of historical reads and has not been benchmarked.

@@ -233,15 +233,11 @@ func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
 		if r == nil || r.Header != h {
 			return errors.New("missing or conflicting archived height")
 		}
-		healthy, err := knownVersion(tx, r.Proof.StorageHash)
-		if err != nil {
-			return err
+		if inventoryErr := checkInventory(tx, r); inventoryErr != nil {
+			return inventoryErr
 		}
-		if !healthy {
-			return errors.New("missing storage inventory")
-		}
-		if _, err = nodeReader(tx)(r.Proof.StorageHash[:]); err != nil {
-			return err
+		if deleteErr := tx.Delete(progress, bootstrapKey); deleteErr != nil {
+			return deleteErr
 		}
 		it, err := tx.Prefix(pending, dbutils.EncodeBlockNumber(n))
 		if err != nil {
@@ -268,4 +264,16 @@ func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
 		}
 		return tx.Put(progress, []byte("finalized"), data)
 	})
+}
+
+func checkInventory(tx kv.Tx, r *record) error {
+	healthy, err := knownVersion(tx, r.Proof.StorageHash)
+	if err != nil {
+		return err
+	}
+	if !healthy {
+		return errors.New("missing storage inventory")
+	}
+	_, err = nodeReader(tx)(r.Proof.StorageHash[:])
+	return err
 }
