@@ -1,0 +1,271 @@
+package vbkarchive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
+)
+
+const (
+	pending  = "Pending"
+	progress = "Progress"
+)
+
+var ErrCaptureGap = errors.New("missing canonical capture")
+
+type candidate struct {
+	Header Header
+	Proof  accounts.AccProofResult
+	Words  map[common.Hash]common.Hash
+}
+
+func candidateKey(h Header) []byte {
+	return append(dbutils.EncodeBlockNumber(uint64(h.Number)), h.Hash[:]...)
+}
+
+// Enqueue runs on the archive writer. Competing blocks must coexist until
+// finality. Never call it on the execution goroutine.
+func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProofResult, words map[common.Hash]common.Hash) error {
+	if proof == nil || h.ParentHash == (common.Hash{}) {
+		return errors.New("missing proof or parent")
+	}
+	if err := checkAccount(h, proof); err != nil {
+		return err
+	}
+	data, err := json.Marshal(candidate{Header: h, Proof: *proof, Words: words})
+	if err != nil {
+		return err
+	}
+	return db.Update(ctx, func(tx kv.RwTx) error {
+		stored, loadErr := load(tx, uint64(h.Number))
+		if loadErr != nil {
+			return loadErr
+		}
+		if stored != nil {
+			if stored.Header != h {
+				return errors.New("capture conflicts with archived header")
+			}
+			return nil
+		}
+		key := candidateKey(h)
+		old, readErr := tx.GetOne(pending, key)
+		if readErr != nil {
+			return readErr
+		}
+		if old != nil && !bytes.Equal(old, data) {
+			return errors.New("conflicting capture for same hash")
+		}
+		return tx.Put(pending, key, data)
+	})
+}
+
+func checkpoint(tx kv.Tx) (Header, error) {
+	var h Header
+	data, err := tx.GetOne(progress, []byte("finalized"))
+	if err != nil || data == nil {
+		return h, err
+	}
+	if decodeErr := json.Unmarshal(data, &h); decodeErr != nil {
+		return h, decodeErr
+	}
+	stored, err := load(tx, uint64(h.Number))
+	if err != nil {
+		return h, err
+	}
+	if h.Number < launchHeight || stored == nil || stored.Header != h {
+		return h, errors.New("invalid archive checkpoint")
+	}
+	return h, nil
+}
+
+func finalizedHeader(ctx context.Context, client *rpc.Client) (Header, error) {
+	var chain hexutil.Uint64
+	if err := client.CallContext(ctx, &chain, "eth_chainId"); err != nil {
+		return Header{}, err
+	}
+	if chain != 1 {
+		return Header{}, errors.New("expected Ethereum mainnet")
+	}
+	var tip Header
+	if err := client.CallContext(ctx, &tip, "eth_getHeaderByNumber", "finalized"); err != nil {
+		return Header{}, err
+	}
+	if tip.Number < launchHeight || tip.Hash == (common.Hash{}) || tip.StateRoot == (common.Hash{}) {
+		return Header{}, errors.New("unavailable finalized header")
+	}
+	anchor, err := getHeader(ctx, client, uint64(tip.Number))
+	if err != nil {
+		return Header{}, err
+	}
+	if anchor != tip {
+		return Header{}, errors.New("finalized header conflict")
+	}
+	return tip, nil
+}
+
+// Advance polls trusted mainnet RPC once and processes at most limit consecutive
+// heights. The return value is the last durable checkpoint, or zero before launch.
+func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (uint64, error) {
+	if limit == 0 {
+		return 0, errors.New("positive advance limit required")
+	}
+	var last Header
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		var readErr error
+		last, readErr = checkpoint(tx)
+		return readErr
+	}); err != nil {
+		return 0, err
+	}
+	n := uint64(last.Number)
+	tip, err := finalizedHeader(ctx, client)
+	if err != nil {
+		return n, err
+	}
+	if tip.Number < last.Number {
+		return n, errors.New("finality regressed")
+	}
+	if n != 0 {
+		current, lookupErr := getHeader(ctx, client, n)
+		if lookupErr != nil {
+			return n, lookupErr
+		}
+		if current != last || (tip.Number == last.Number && tip != last) {
+			return n, errors.New("finalized checkpoint conflict")
+		}
+	}
+	// Validate the full link to finality before publishing even one height.
+	// Limit the RPC work when a fresh archive needs historical backfill.
+	next := max(n+1, uint64(launchHeight))
+	if uint64(tip.Number)-max(n, uint64(launchHeight-1)) > 4096 {
+		return n, errors.New("finality gap exceeds 4096 blocks, backfill required")
+	}
+	parent := tip.ParentHash
+	path := []Header{tip}
+	for height := uint64(tip.Number); height > next; height-- {
+		h, lookupErr := getHeader(ctx, client, height-1)
+		if lookupErr != nil {
+			return n, lookupErr
+		}
+		if h.Hash != parent {
+			return n, fmt.Errorf("canonical header conflict at %d", height-1)
+		}
+		path = append(path, h)
+		parent = h.ParentHash
+	}
+	if n == uint64(tip.Number) {
+		return n, nil
+	}
+	if n != 0 && parent != last.Hash {
+		return n, errors.New("canonical parent conflict")
+	}
+	for i := len(path) - 1; i >= 0 && limit > 0; i-- {
+		h := path[i]
+		if promoteErr := promote(ctx, db, last, h); promoteErr != nil {
+			return n, fmt.Errorf("height %d: %w", h.Number, promoteErr)
+		}
+		last, n = h, uint64(h.Number)
+		limit--
+	}
+	return n, nil
+}
+
+func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
+	n := uint64(h.Number)
+	var queued candidate
+	var saved bool
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		r, err := load(tx, n)
+		if err != nil {
+			return err
+		}
+		if r != nil {
+			if r.Header != h {
+				return errors.New("archived header conflict")
+			}
+			saved = true
+			return nil
+		}
+		data, err := tx.GetOne(pending, candidateKey(h))
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			return ErrCaptureGap
+		}
+		return json.Unmarshal(data, &queued)
+	}); err != nil {
+		return err
+	}
+	// A crash after ingestion leaves a valid height. A retry takes the saved
+	// branch above and completes cleanup without requiring another capture.
+	if saved {
+		if _, err := Prove(ctx, db, n, nil); err != nil {
+			return err
+		}
+	} else {
+		if err := IngestFinalized(ctx, db, h, queued.Header, &queued.Proof, queued.Words); err != nil {
+			return err
+		}
+	}
+	return db.Update(ctx, func(tx kv.RwTx) error {
+		current, err := checkpoint(tx)
+		if err != nil {
+			return err
+		}
+		if current != last {
+			return errors.New("archive checkpoint changed")
+		}
+		// A proof reader can quarantine a version between ingestion and cleanup.
+		r, err := load(tx, n)
+		if err != nil {
+			return err
+		}
+		if r == nil || r.Header != h {
+			return errors.New("missing or conflicting archived height")
+		}
+		healthy, err := knownVersion(tx, r.Proof.StorageHash)
+		if err != nil {
+			return err
+		}
+		if !healthy {
+			return errors.New("missing storage inventory")
+		}
+		if _, err = nodeReader(tx)(r.Proof.StorageHash[:]); err != nil {
+			return err
+		}
+		it, err := tx.Prefix(pending, dbutils.EncodeBlockNumber(n))
+		if err != nil {
+			return err
+		}
+		var keys [][]byte
+		for it.HasNext() {
+			key, _, nextErr := it.Next()
+			if nextErr != nil {
+				it.Close()
+				return nextErr
+			}
+			keys = append(keys, bytes.Clone(key))
+		}
+		it.Close()
+		for _, key := range keys {
+			if deleteErr := tx.Delete(pending, key); deleteErr != nil {
+				return deleteErr
+			}
+		}
+		data, err := json.Marshal(h)
+		if err != nil {
+			return err
+		}
+		return tx.Put(progress, []byte("finalized"), data)
+	})
+}

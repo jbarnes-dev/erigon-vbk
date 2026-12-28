@@ -1,9 +1,11 @@
 package vbkarchive
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -15,6 +17,39 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+type faultDB struct {
+	kv.RwDB
+	fail      *common.Hash
+	afterView func()
+}
+
+type faultTx struct {
+	kv.Tx
+	fail common.Hash
+}
+
+var errRead = errors.New("read unavailable")
+
+func (tx faultTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == nodes && bytes.Equal(key, tx.fail[:]) {
+		return nil, errRead
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
+func (db faultDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	err := db.RwDB.View(ctx, func(tx kv.Tx) error {
+		if db.fail != nil {
+			tx = faultTx{tx, *db.fail}
+		}
+		return f(tx)
+	})
+	if db.afterView != nil {
+		db.afterView()
+	}
+	return err
+}
 
 func TestLaunchArchive(t *testing.T) {
 	ctx := t.Context()
@@ -76,11 +111,38 @@ func TestLaunchArchive(t *testing.T) {
 	_, err := Prove(ctx, db, height-1, keys)
 	require.Error(t, err)
 	hash := crypto.Keccak256Hash(f.Proof.StorageProof[0].Proof[1])
+	t.Run("temporary read failure", func(t *testing.T) {
+		_, readFailure := Prove(ctx, faultDB{RwDB: db, fail: &hash}, height, keys)
+		require.ErrorIs(t, readFailure, errRead)
+		require.NoError(t, save(ctx, db, f.Header, f.Proof, nil))
+	})
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, hash[:]) }))
+	t.Run("concurrent repair", func(t *testing.T) {
+		repairedDB := faultDB{RwDB: db, afterView: func() { require.NoError(t, RepairInventory(ctx, db, f.Header, &f.Proof, f.Slots)) }}
+		_, pathErr := Prove(ctx, repairedDB, height, keys)
+		require.Error(t, pathErr)
+		require.NoError(t, save(ctx, db, f.Header, f.Proof, nil))
+	})
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Put(nodes, hash[:], []byte{1})
 	}))
 	_, err = Prove(ctx, db, height, keys)
 	require.Error(t, err)
+	next := f.Header
+	next.Number += 2
+	next.ParentHash = f.Header.Hash
+	next.Hash = common.Hash{3}
+	before, err := Stats(ctx, db)
+	require.NoError(t, err)
+	require.Error(t, IngestFinalized(ctx, db, next, next, &f.Proof, nil))
+	after, err := Stats(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, RepairInventory(ctx, db, f.Header, &f.Proof, f.Slots))
+	require.NoError(t, IngestFinalized(ctx, db, next, next, &f.Proof, nil))
+	repaired, err := Prove(ctx, db, height+2, keys)
+	require.NoError(t, err)
+	require.Equal(t, f.Proof, repaired)
 }
 
 func TestInventoryPagination(t *testing.T) {
@@ -120,7 +182,8 @@ func TestFinalizedBackfill(t *testing.T) {
 		StorageHash:  common.HexToHash("0x8a05f1ef824e671c83a73bb7cbf2577bdba80b294217a16e33ae70035f5590ac"),
 		AccountProof: []hexutil.Bytes{hexutil.FromHex("0xf86aa12061fe1c0f84651290fd04e3a9129fcd1b537c36295b66b576b50bfb0f833d8993b846f8440180a08a05f1ef824e671c83a73bb7cbf2577bdba80b294217a16e33ae70035f5590aca04e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")},
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tagged := next
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage
 			Method string
@@ -136,6 +199,9 @@ func TestFinalizedBackfill(t *testing.T) {
 			result = "0x1"
 		case "eth_getHeaderByNumber":
 			result = next
+			if string(req.Params[0]) == `"finalized"` {
+				result = tagged
+			}
 			if string(req.Params[0]) == `"0x116d2db"` {
 				result = h
 			}
@@ -154,11 +220,19 @@ func TestFinalizedBackfill(t *testing.T) {
 			t.Error(err)
 		}
 	}))
-	defer server.Close()
 	n := uint64(h.Number)
-	require.Error(t, Backfill(ctx, db, server.URL, n, n+1, false))
-	require.NoError(t, Backfill(ctx, db, server.URL, n, n, true))
-	require.NoError(t, Backfill(ctx, db, server.URL, n, n, true))
+	require.Error(t, backfill(ctx, db, c, n, n+1, false))
+	tagged.Hash = common.Hash{}
+	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "unavailable finalized header")
+	tagged.Hash = common.Hash{7}
+	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "finalized header conflict")
+	_, missingErr := Prove(ctx, db, n, nil)
+	require.ErrorContains(t, missingErr, "not archived")
+	tagged = next
+	require.NoError(t, backfill(ctx, db, c, n, n, true))
+	require.NoError(t, backfill(ctx, db, c, n, n, true))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, h.StateRoot[:]) }))
+	require.NoError(t, backfill(ctx, db, c, n, n, true))
 	got, err := Prove(ctx, db, n, []common.Hash{key})
 	require.NoError(t, err)
 	require.Equal(t, "0x1", got.StorageProof[0].Value.String())

@@ -157,7 +157,13 @@ func applyUpdates(read func([]byte) ([]byte, error), before, after common.Hash, 
 func updateBatch(ctx context.Context, db kv.RoDB, before, after common.Hash, writes map[common.Hash]common.Hash) (map[common.Hash][]byte, error) {
 	var batch map[common.Hash][]byte
 	err := db.View(ctx, func(tx kv.Tx) error {
-		var err error
+		ok, err := knownVersion(tx, before)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("missing parent storage inventory")
+		}
 		batch, err = applyUpdates(nodeReader(tx), before, after, writes)
 		return err
 	})

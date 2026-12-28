@@ -13,6 +13,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -50,7 +51,7 @@ func Open(ctx context.Context, path string) (kv.RwDB, error) {
 	return mdbx.New(dbcfg.TemporaryDB, log.New()).Durable().Path(filepath.Join(path, "vbk-mainnet-v1")).
 		GrowthStep(16 * datasize.MB).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
-			return kv.TableCfg{nodes: {}, heights: {}, versions: {}}
+			return kv.TableCfg{nodes: {}, heights: {}, versions: {}, pending: {}, progress: {}}
 		}).Open(ctx)
 }
 
@@ -118,7 +119,7 @@ func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, 
 			}
 		}
 		if batch == nil {
-			ok, err := tx.Has(versions, p.StorageHash[:])
+			ok, err := knownVersion(tx, p.StorageHash)
 			if err != nil {
 				return err
 			}
@@ -146,22 +147,28 @@ func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, 
 	})
 }
 
+type damagedNode struct{ hash common.Hash }
+
+func (e *damagedNode) Error() string { return fmt.Sprintf("missing or corrupt node %s", e.hash) }
+
 func nodeReader(tx kv.Tx) func([]byte) ([]byte, error) {
 	return func(hash []byte) ([]byte, error) {
 		b, err := tx.GetOne(nodes, hash)
-		if err != nil || b == nil {
+		key := common.BytesToHash(hash)
+		if err != nil || (b == nil && key == empty.RootHash) {
 			return nil, err
 		}
-		if crypto.Keccak256Hash(b) != common.BytesToHash(hash) {
-			return nil, fmt.Errorf("corrupt node %x", hash)
+		if b == nil || crypto.Keccak256Hash(b) != key {
+			return nil, &damagedNode{key}
 		}
 		// MDBX owns the original buffer until the read transaction ends.
 		return bytes.Clone(b), nil
 	}
 }
 
-func Prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
+func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
 	var p accounts.AccProofResult
+	var checkingStorage bool
 	err := db.View(ctx, func(tx kv.Tx) error {
 		r, err := load(tx, height)
 		if err != nil {
@@ -183,6 +190,7 @@ func Prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (
 		if err := checkAccount(r.Header, &p); err != nil {
 			return err
 		}
+		checkingStorage = true
 		p.StorageProof = make([]accounts.StorProofResult, 0, len(keys))
 		for _, key := range keys {
 			hash := crypto.Keccak256Hash(key[:])
@@ -206,9 +214,35 @@ func Prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (
 			}
 			p.StorageProof = append(p.StorageProof, s)
 		}
+		checkingStorage = false
 		return nil
 	})
+	// Quarantine a version with a broken proof path. Keep all its nodes so
+	// full inventory repair can restore it without losing shared history.
+	var damaged *damagedNode
+	if checkingStorage && errors.As(err, &damaged) && ctx.Err() == nil {
+		markErr := db.Update(ctx, func(tx kv.RwTx) error {
+			// A writer may have repaired this node since the failed read.
+			_, readErr := nodeReader(tx)(damaged.hash[:])
+			if !errors.As(readErr, &damaged) {
+				return readErr
+			}
+			return tx.Put(versions, p.StorageHash[:], []byte{0})
+		})
+		return accounts.AccProofResult{}, errors.Join(err, markErr)
+	}
 	return p, err
+}
+
+func knownVersion(tx kv.Tx, root common.Hash) (bool, error) {
+	data, err := tx.GetOne(versions, root[:])
+	if err != nil || data == nil {
+		return false, err
+	}
+	if len(data) != 1 || data[0] != 1 {
+		return false, errors.New("damaged storage version requires verified inventory")
+	}
+	return true, nil
 }
 
 type tableStats struct {

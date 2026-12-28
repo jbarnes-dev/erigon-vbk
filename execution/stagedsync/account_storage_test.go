@@ -10,6 +10,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -20,6 +21,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/vbkarchive"
+	"github.com/erigontech/erigon/rpc"
 )
 
 func TestCaptureStorageWords(t *testing.T) {
@@ -52,17 +54,30 @@ func TestCaptureAccountProofStorage(t *testing.T) {
 	}
 }
 
+var storageSequence = [][3]uint64{
+	{257, 258, 0},
+	{257, 514, 515},
+	{0, 514, 515},
+	{0, 516, 515},
+	{0, 0, 0},
+}
+
+func captureKeys() []common.Hash {
+	start := uint256.NewInt(18474601).Bytes32()
+	return []common.Hash{common.HexToHash("0x01"), common.HexToHash("0x05"), crypto.Keccak256Hash(append(start[:], make([]byte, 32)...))}
+}
+
 func testStorageCapture(t *testing.T) {
 	ctx := t.Context()
 	_, refTx, ref := setupStepTest(t)
 	db, tx, sd := setupStepTest(t)
-	for n := uint64(0); n <= 2; n++ {
+	for n := uint64(0); n <= uint64(len(storageSequence)); n++ {
 		require.NoError(t, rawdbv3.TxNums.Append(refTx, n, n))
 		require.NoError(t, rawdbv3.TxNums.Append(tx, n, n))
 	}
 	ref.SetDeferCommitmentUpdates(false)
 	sd.SetDeferCommitmentUpdates(true)
-	// Use synthetic blocks at the archive's first two supported heights.
+	// Use synthetic blocks at the archive's first supported heights.
 	const start = 18272987
 	cc, out := newAheadCalculator(t, sd, db, start+1)
 	var captures []*accountCapture
@@ -72,10 +87,10 @@ func testStorageCapture(t *testing.T) {
 	target := common.HexToAddress("0x71518580f36FeCEFfE0721F06bA4703218cD7F63")
 	addr := accounts.InternAddress(target)
 	tree := trie.NewInMemoryTrie(nil)
-	for n := uint64(1); n <= 2; n++ {
+	for n := uint64(1); n <= uint64(len(storageSequence)); n++ {
 		height := start + n - 1
 		hash := common.Hash{byte(n)}
-		if n == 2 {
+		if n >= 2 {
 			sd.SavePastChangesetAccumulator(hash, height, &changeset.StateChangeSet{})
 		}
 		ws := newWS()
@@ -86,13 +101,26 @@ func testStorageCapture(t *testing.T) {
 		require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, target[:], data, n, nil))
 		ws.nonce(addr, v, n).bal(addr, v, acc.Balance).codeHash(addr, v, acc.CodeHash)
 
-		// Block 2 keeps slot 1, updates slot 2 and adds slot 3.
-		for i := n; i <= n+1; i++ {
-			slot := uint256.NewInt(i).Bytes32()
+		var prev [3]uint64
+		if n > 1 {
+			prev = storageSequence[n-2]
+		}
+		changes := 0
+		for i, slot := range captureKeys() {
+			word := storageSequence[n-1][i]
+			if prev[i] == word {
+				continue
+			}
+			changes++
 			key := append(bytes.Clone(target[:]), slot[:]...)
-			value := uint256.NewInt(256*n + i)
-			require.NoError(t, ref.DomainPut(kv.StorageDomain, refTx, key, value.Bytes(), n, nil))
-			require.NoError(t, sd.DomainPut(kv.StorageDomain, tx, key, value.Bytes(), n, nil))
+			value := uint256.NewInt(word)
+			if word == 0 {
+				require.NoError(t, ref.DomainDel(kv.StorageDomain, refTx, key, n, nil))
+				require.NoError(t, sd.DomainDel(kv.StorageDomain, tx, key, n, nil))
+			} else {
+				require.NoError(t, ref.DomainPut(kv.StorageDomain, refTx, key, value.Bytes(), n, nil))
+				require.NoError(t, sd.DomainPut(kv.StorageDomain, tx, key, value.Bytes(), n, nil))
+			}
 			ws.stor(addr, accounts.InternKey(slot), v, *value)
 		}
 		raw, err := ref.ComputeCommitment(ctx, refTx, true, height, n, "", nil)
@@ -110,7 +138,7 @@ func testStorageCapture(t *testing.T) {
 		require.Empty(t, out)
 		require.NotNil(t, record)
 		require.NoError(t, sd.FlushPendingUpdates(tx))
-		require.Len(t, record.words, 2)
+		require.Len(t, record.words, changes)
 		for key, word := range record.words {
 			tree.Update(key[:], bytes.TrimLeft(word[:], "\x00"))
 		}
@@ -148,21 +176,120 @@ func checkCapturedArchive(t *testing.T, headers []vbkarchive.Header, captures []
 		require.ErrorContains(t, err, "not archived")
 		require.NoError(t, ingest(1, captures[1]))
 		require.NoError(t, ingest(1, captures[1]))
+		for i := 2; i < len(headers); i++ {
+			if i == 3 {
+				require.NoError(t, ingest(i, captures[i]))
+				continue
+			}
+			before, statErr := vbkarchive.Stats(ctx, db)
+			require.NoError(t, statErr)
+			require.ErrorContains(t, ingest(i, captures[i]), "deletion")
+			after, statErr := vbkarchive.Stats(ctx, db)
+			require.NoError(t, statErr)
+			require.Equal(t, before, after)
+			require.NoError(t, vbkarchive.RepairInventory(ctx, db, headers[i], captures[i].proof, occupiedSlots(i)))
+		}
 	}()
 
 	db, err := vbkarchive.Open(ctx, path)
 	require.NoError(t, err)
 	defer db.Close()
-	keys := []common.Hash{common.HexToHash("0x01"), common.HexToHash("0x02"), common.HexToHash("0x03")}
+	checkQueuedStorage(t, headers[:4], captures[:4])
+	keys := captureKeys()
 	for i, h := range headers {
 		p, err := vbkarchive.Prove(ctx, db, uint64(h.Number), keys)
 		require.NoError(t, err)
 		require.Equal(t, captures[i].proof.AccountProof, p.AccountProof)
 		require.Len(t, p.StorageProof, 3)
-		want := [2][3]uint64{{257, 258, 0}, {257, 514, 515}}
+		want := storageSequence
 		for k, slot := range p.StorageProof {
 			require.Equal(t, uint256.NewInt(want[i][k]), (*uint256.Int)(slot.Value))
 		}
 		t.Logf("reopened height=%d slots=%v", h.Number, want[i])
+	}
+}
+
+func occupiedSlots(i int) map[common.Hash]common.Hash {
+	occupied := make(map[common.Hash]common.Hash)
+	for j, slot := range captureKeys() {
+		if word := storageSequence[i][j]; word != 0 {
+			occupied[crypto.Keccak256Hash(slot[:])] = uint256.NewInt(word).Bytes32()
+		}
+	}
+	return occupied
+}
+
+type captureChain []vbkarchive.Header
+
+func (c captureChain) ChainId() hexutil.Uint64 { return 1 }
+
+func (c captureChain) GetHeaderByNumber(tag string) vbkarchive.Header {
+	if tag == "finalized" {
+		return c[len(c)-1]
+	}
+	for _, h := range c {
+		if tag == hexutil.EncodeUint64(uint64(h.Number)) {
+			return h
+		}
+	}
+	return vbkarchive.Header{}
+}
+
+func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture) {
+	ctx := t.Context()
+	server := rpc.NewServer(1, false, false, false, log.New(), 0)
+	defer server.Stop()
+	require.NoError(t, server.RegisterName("eth", captureChain(headers)))
+	client := rpc.DialInProc(server, log.New())
+	defer client.Close()
+	for _, tamper := range []bool{false, true} {
+		path := t.TempDir()
+		func() {
+			db, err := vbkarchive.Open(ctx, path)
+			require.NoError(t, err)
+			defer db.Close()
+			for i, c := range captures {
+				words := c.words
+				if i == 1 && tamper {
+					words = map[common.Hash]common.Hash{{1}: {2}}
+				}
+				require.NoError(t, vbkarchive.Enqueue(ctx, db, headers[i], c.proof, words))
+			}
+			last, err := vbkarchive.Advance(ctx, db, client, 4)
+			if tamper {
+				require.Error(t, err)
+				require.Equal(t, uint64(headers[0].Number), last)
+			} else {
+				require.ErrorContains(t, err, "deletion")
+				require.Equal(t, uint64(headers[1].Number), last)
+				require.NoError(t, vbkarchive.RepairInventory(ctx, db, headers[2], captures[2].proof, occupiedSlots(2)))
+				last, err = vbkarchive.Advance(ctx, db, client, 4)
+				require.NoError(t, err)
+				require.Equal(t, uint64(headers[3].Number), last)
+				require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+					count, countErr := tx.Count("Pending")
+					require.Zero(t, count)
+					return countErr
+				}))
+			}
+		}()
+		func() {
+			db, err := vbkarchive.Open(ctx, path)
+			require.NoError(t, err)
+			defer db.Close()
+			for i, h := range headers {
+				got, proofErr := vbkarchive.Prove(ctx, db, uint64(h.Number), captureKeys())
+				if tamper && i >= 1 {
+					require.ErrorContains(t, proofErr, "not archived")
+					continue
+				}
+				require.NoError(t, proofErr)
+				require.Equal(t, captures[i].proof.AccountProof, got.AccountProof)
+				require.Len(t, got.StorageProof, 3)
+				for j, slot := range got.StorageProof {
+					require.Equal(t, uint256.NewInt(storageSequence[i][j]), (*uint256.Int)(slot.Value))
+				}
+			}
+		}()
 	}
 }

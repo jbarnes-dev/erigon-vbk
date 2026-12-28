@@ -11,7 +11,9 @@ import (
 	"strconv"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/internal/vbkarchive"
+	"github.com/erigontech/erigon/rpc"
 )
 
 func run(ctx context.Context) error {
@@ -20,7 +22,7 @@ func run(ctx context.Context) error {
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
 	}
 	db, err := vbkarchive.Open(ctx, *path)
 	if err != nil {
@@ -42,6 +44,18 @@ func run(ctx context.Context) error {
 		return err
 	}
 	switch flag.Arg(0) {
+	case "advance":
+		if flag.NArg() != 2 {
+			return errors.New("expected maximum number of heights")
+		}
+		client, dialErr := rpc.DialHTTP(*url, log.New())
+		if dialErr != nil {
+			return dialErr
+		}
+		defer client.Close()
+		last, advanceErr := vbkarchive.Advance(ctx, db, client, n)
+		fmt.Fprintf(os.Stderr, "archive checkpoint %d\n", last)
+		return advanceErr
 	case "backfill":
 		if flag.NArg() != 3 {
 			return errors.New("expected first and last block")
@@ -64,7 +78,7 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, backfill or proof")
+		return errors.New("expected stats, advance, backfill or proof")
 	}
 }
 

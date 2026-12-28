@@ -87,9 +87,15 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 		return headerErr
 	}
 	var old *record
+	var healthy bool
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var err error
 		old, err = load(tx, n)
+		if err == nil && old != nil {
+			data, readErr := tx.GetOne(versions, old.Proof.StorageHash[:])
+			healthy = len(data) == 1 && data[0] == 1
+			return readErr
+		}
 		return err
 	}); err != nil {
 		return err
@@ -98,7 +104,12 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 		if old.Header != h {
 			return errors.New("stored header differs from source")
 		}
-		return nil
+		if healthy {
+			_, proofErr := Prove(ctx, db, n, nil)
+			if _, damaged := errors.AsType[*damagedNode](proofErr); !damaged {
+				return proofErr
+			}
+		}
 	}
 	var p accounts.AccProofResult
 	if err := c.CallContext(ctx, &p, "eth_getProof", delegator, []string{}, hexutil.EncodeUint64(n)); err != nil {
@@ -111,7 +122,10 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 	var known bool
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var err error
-		known, err = tx.Has(versions, p.StorageHash[:])
+		if old != nil {
+			return nil
+		}
+		known, err = knownVersion(tx, p.StorageHash)
 		if err == nil && !known && incremental {
 			previous, err = load(tx, n-1)
 		}
@@ -164,15 +178,12 @@ func Backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64, in
 		return err
 	}
 	defer c.Close()
-	var chain hexutil.Uint64
-	if err := c.CallContext(ctx, &chain, "eth_chainId"); err != nil {
-		return err
-	}
-	if chain != 1 {
-		return errors.New("expected Ethereum mainnet")
-	}
-	var finalized Header
-	if err := c.CallContext(ctx, &finalized, "eth_getHeaderByNumber", "finalized"); err != nil {
+	return backfill(ctx, db, c, start, end, incremental)
+}
+
+func backfill(ctx context.Context, db kv.RwDB, c *rpc.Client, start, end uint64, incremental bool) error {
+	finalized, err := finalizedHeader(ctx, c)
+	if err != nil {
 		return err
 	}
 	if start < launchHeight || start > end || end >= uint64(finalized.Number) {

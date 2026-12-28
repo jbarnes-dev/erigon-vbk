@@ -34,10 +34,17 @@ func IngestFinalized(ctx context.Context, db kv.RwDB, finalized, candidate Heade
 			if parent == nil || parent.Header.Hash != candidate.ParentHash {
 				return errors.New("missing or conflicting archive parent")
 			}
+			ok, versionErr := knownVersion(tx, parent.Proof.StorageHash)
+			if versionErr != nil {
+				return versionErr
+			}
+			if !ok {
+				return errors.New("missing parent storage inventory")
+			}
 			previous = parent
 		}
 		var err error
-		known, err = tx.Has(versions, proof.StorageHash[:])
+		known, err = knownVersion(tx, proof.StorageHash)
 		return err
 	})
 	if err != nil {
@@ -61,4 +68,20 @@ func IngestFinalized(ctx context.Context, db kv.RwDB, finalized, candidate Heade
 		return err
 	}
 	return save(ctx, db, candidate, *proof, batch)
+}
+
+// RepairInventory checks a complete inventory against a trusted finalized
+// header before restoring nodes or filling a gap left by a deletion.
+func RepairInventory(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProofResult, slots map[common.Hash]common.Hash) error {
+	if proof == nil || hasDeletion(slots) {
+		return errors.New("expected account proof and occupied slots")
+	}
+	if err := checkAccount(h, proof); err != nil {
+		return err
+	}
+	batch, err := storageNodes(proof.StorageHash, slots)
+	if err != nil {
+		return err
+	}
+	return save(ctx, db, h, *proof, batch)
 }

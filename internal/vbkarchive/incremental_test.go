@@ -3,7 +3,6 @@ package vbkarchive
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -12,8 +11,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func TestIncrementalStorage(t *testing.T) {
@@ -28,6 +26,10 @@ func TestIncrementalStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, &cases))
 	require.Len(t, cases, 2)
+	ctx := t.Context()
+	db, openErr := Open(ctx, t.TempDir())
+	require.NoError(t, openErr)
+	defer db.Close()
 	for _, tc := range cases {
 		old := make(map[common.Hash][]byte)
 		for _, node := range tc.Paths {
@@ -43,6 +45,17 @@ func TestIncrementalStorage(t *testing.T) {
 		batch, err := applyUpdates(read, tc.Before, tc.After, updates)
 		require.NoError(t, err)
 		require.Len(t, batch, len(tc.Added))
+		// Valid update paths alone cannot establish that untouched branches are healthy.
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+			for hash, node := range old {
+				if putErr := tx.Put(nodes, hash[:], node); putErr != nil {
+					return putErr
+				}
+			}
+			return tx.Put(versions, tc.Before[:], []byte{0})
+		}))
+		_, batchErr := updateBatch(ctx, db, tc.Before, tc.After, updates)
+		require.ErrorContains(t, batchErr, "damaged storage version")
 		for _, hash := range tc.Added {
 			require.Equal(t, hash, crypto.Keccak256Hash(batch[hash]))
 		}
@@ -88,7 +101,7 @@ func TestTraceWrites(t *testing.T) {
 	key := common.HexToHash("0x05")
 	value := common.HexToHash("0x01")
 	h := Header{Hash: key}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage
 			Method string
@@ -114,10 +127,6 @@ func TestTraceWrites(t *testing.T) {
 			t.Error(err)
 		}
 	}))
-	defer server.Close()
-	c, err := rpc.DialHTTP(server.URL, log.New())
-	require.NoError(t, err)
-	defer c.Close()
 	writes, err := traceWrites(t.Context(), c, h)
 	require.NoError(t, err)
 	require.Equal(t, map[common.Hash]common.Hash{crypto.Keccak256Hash(key[:]): value}, writes)
