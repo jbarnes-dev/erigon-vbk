@@ -170,7 +170,7 @@ func compareProof(ctx context.Context, db kv.RoDB, client *rpc.Client, h Header,
 		if err != nil {
 			return err
 		}
-		if pathErr := addStorageProofs(tx, &r.Proof, keys); pathErr != nil {
+		if pathErr := addStorageProofs(ctx, tx, &r.Proof, keys); pathErr != nil {
 			return pathErr
 		}
 		local, err = json.Marshal(r.Proof)

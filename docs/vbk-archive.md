@@ -322,3 +322,22 @@ go test -race -count=3 -run '^TestCapture(AfterParallelValidation|RejectedBatch|
 ```
 
 The Amsterdam fixture holds the state root constant while independently corrupting the receipt root and adding a phantom account to the block access list. A separate three-block test delays the middle receipt verdict until the third block reaches engine finalization. The valid control delivers three independently verified proofs. The rejected run delivers none. This test establishes that later execution ran, without assuming that the calculator finished its third proof before rejection.
+
+## Stage 2E.6 checkpoint-aware proof lookup
+
+Use a disposable archive and a trusted mainnet Erigon endpoint. This diagnostic opens the archive read-only and requires the endpoint even on a local hit. It leaves the node's public eth_getProof handler unchanged.
+
+```bash
+slot=$(printf '0x%064x' 5)
+"$bin" -db "$dir" -rpc "$rpc" lookup 18272987 "$slot"
+"$bin" -db "$dir" -rpc "$rpc" lookup 18272988
+```
+
+Supply a decimal height at or after deployment (18272987) and zero to 64 full 32-byte slot keys. Omit keys for an account-only proof. The command preserves duplicates and input order. It emits the delegator proof as JSON on stdout and reports `proof source archive` or `proof source rpc` on stderr. The default total deadline is two minutes. Pass `-timeout` before the command to override it.
+
+- The command checks mainnet and the source's finalized header, then resolves the requested numbered header. A local hit requires a height at or below both the source's finalized height and the archive's published checkpoint. A pending capture, backfill row or incomplete recovery cursor cannot extend this boundary. Previously published heights remain eligible during a scan.
+- The offline Lookup function expects a canonical mainnet header from the caller. It reads the checkpoint, requested record, storage inventory marker and requested proof paths in one MDBX snapshot. The archived number, hash, parent and state root must match. It verifies the account and every requested storage proof. Other addresses and pre-deployment heights are misses for this internal function.
+- With no checkpoint or a height above either boundary, the CLI requests eth_getProof by block hash with requireCanonical enabled. It verifies the account against the resolved state root and checks the slot count, order, keys, values and proof paths. Both routes reread the numbered header before returning. A changed header invalidates the result.
+- Missing published rows, header conflicts, quarantined versions and failed reads or verification return errors without a partial proof or silent fallback. Lookup never writes a quarantine marker. Investigate the archive separately. The existing `proof` command can inspect unpublished data and can quarantine broken storage paths.
+
+The CLI supports only the delegator and full-width slot keys. Future RPC integration must preserve Erigon request validation, canonical block selection, short-key formatting and pruning errors. Retain general commitment history.

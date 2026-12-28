@@ -215,7 +215,7 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 			return err
 		}
 		checkingStorage = true
-		if pathErr := addStorageProofs(tx, &p, keys); pathErr != nil {
+		if pathErr := addStorageProofs(ctx, tx, &p, keys); pathErr != nil {
 			return pathErr
 		}
 		checkingStorage = false
@@ -241,11 +241,14 @@ func Prove(ctx context.Context, db kv.RwDB, height uint64, keys []common.Hash) (
 	return p, err
 }
 
-func addStorageProofs(tx kv.Tx, p *accounts.AccProofResult, keys []common.Hash) error {
+func addStorageProofs(ctx context.Context, tx kv.Tx, p *accounts.AccProofResult, keys []common.Hash) error {
 	read := nodeReader(tx)
 
 	p.StorageProof = make([]accounts.StorProofResult, 0, len(keys))
 	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hash := crypto.Keccak256Hash(key[:])
 		path, value, err := witness.ProofFromReader(read, p.StorageHash[:], hash[:])
 		if err != nil {
