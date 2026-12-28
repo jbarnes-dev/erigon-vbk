@@ -429,6 +429,12 @@ func (fx *resumeBALFixture) moveToStateFiles(t *testing.T, db kv.TemporalRwDB, d
 // invalid-block verdict and the operational error, at most one of them set.
 func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumePoint) (*RejectedBlockError, error) {
 	t.Helper()
+	return fx.execBlocks(t, []*types.Block{block}, point, stages.ModeForkValidation, nil)
+}
+
+func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, point resumePoint, mode stages.Mode, capture *accountObserver) (*RejectedBlockError, error) {
+	t.Helper()
+	block := blocks[0]
 	ctx := context.Background()
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
@@ -491,8 +497,17 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 	if point != fromBlockStart {
 		rng.initialTxNum = resumeBALBlockStartTxNum + uint64(point)
 	}
-	src := &singleBlockSource{block: block, num: 1, parent: fx.genesis.Header(), bal: block.BlockAccessList()}
-	out, err := ExecV3(ctx, cfg, domains, rwTx, stages.ModeForkValidation, false, "resume-bal", rng, src, logger)
+	var src blockSource = &singleBlockSource{block: block, num: 1, parent: fx.genesis.Header(), bal: block.BlockAccessList()}
+	if len(blocks) > 1 {
+		headers := map[uint64]*types.Header{0: fx.genesis.Header()}
+		for _, b := range blocks {
+			headers[b.NumberU64()] = b.Header()
+		}
+		src = &multiBlockSource{blocks: blocks, headers: headers}
+		rng.maxBlockNum = blocks[len(blocks)-1].NumberU64()
+	}
+	cfg.capture = capture
+	out, err := ExecV3(ctx, cfg, domains, rwTx, mode, mode == stages.ModeApplyingBlocks, "resume-bal", rng, src, logger)
 	if err != nil {
 		require.Nil(t, out.verdict)
 		return nil, err

@@ -89,6 +89,7 @@ When rwLoop has nothing to do - it does Prune, or flush of WAL to RwTx (agg.rota
 
 type parallelExecutor struct {
 	txExecutor
+	captures *captureBatch
 	// verdict and exhausted carry the apply loop's typed outcome as data, out of a
 	// run whose executor stayed healthy. At most one is set, and neither is set when
 	// exec() returns an operational error: operational outranks verdict outranks
@@ -427,6 +428,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit)
 	if err != nil {
 		return nil, nil, err
+	}
+	if pe.captures != nil {
+		calculator.observer = pe.captures.observer(pe.cfg.capture.address)
 	}
 	calculator.Start(ctx)
 	defer calculator.Stop()

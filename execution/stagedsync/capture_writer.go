@@ -22,7 +22,7 @@ type captureWriter struct {
 }
 
 func newCaptureWriter(ctx context.Context, db kv.RwDB) *captureWriter {
-	w := &captureWriter{queue: make(chan *accountCapture, 16), done: make(chan struct{})}
+	w := &captureWriter{queue: make(chan *accountCapture, captureCapacity), done: make(chan struct{})}
 	go w.run(ctx, db)
 	return w
 }

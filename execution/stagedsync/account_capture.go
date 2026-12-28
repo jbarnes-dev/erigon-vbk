@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -92,4 +93,54 @@ func captureStorageWords(vm *state.VersionMap, lastTxNum uint64, target common.A
 		}
 	}
 	return words, nil
+}
+
+const captureCapacity = 16
+
+// The calculator can finish before the apply loop checks receipts and the
+// block access list. Only the calculator writes this buffer. ExecV3 releases
+// it after both consumers stop and the entire batch passes validation.
+type captureBatch struct {
+	records []*accountCapture
+	err     error
+}
+
+func (b *captureBatch) observer(address common.Address) *accountObserver {
+	return &accountObserver{
+		address: address,
+		ready: func(height uint64) bool {
+			if b.err == nil && len(b.records) == captureCapacity {
+				b.err = fmt.Errorf("capture batch full at block %d", height)
+			}
+			return b.err == nil
+		},
+		receive: func(c *accountCapture, err error) {
+			if err != nil {
+				b.err = err
+				return
+			}
+			b.records = append(b.records, c)
+		},
+	}
+}
+
+// A successful execution batch can still be rolled back by the caller.
+// Released records remain provisional until canonical finality.
+func (b *captureBatch) release(o *accountObserver, last uint64) {
+	if b.err != nil {
+		o.receive(nil, b.err)
+		return
+	}
+	for _, c := range b.records {
+		if c.number > last {
+			o.receive(nil, fmt.Errorf("capture block %d beyond applied block %d", c.number, last))
+			return
+		}
+	}
+	for _, c := range b.records {
+		if o.ready != nil && !o.ready(c.number) {
+			return
+		}
+		o.receive(c, nil)
+	}
 }

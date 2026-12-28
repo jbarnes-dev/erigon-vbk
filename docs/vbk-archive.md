@@ -222,7 +222,8 @@ The calculator checks capacity before building a proof. It still reads the proof
 
 | Resource | Limit |
 | --- | ---: |
-| Buffered captures, excluding the current write | 16 |
+| Buffered captures in the writer, excluding the current write | 16 |
+| Additional provisional captures per parallel execution batch (Stage 2E.5) | 16 |
 | Recorded delegator storage keys per block | 4096 |
 | Encoded candidate in Pending | 1 MiB |
 | Durable Pending entries, including competing hashes | 1024 |
@@ -307,3 +308,17 @@ go test -count=1 -run '^TestCaptureBatchRecovery$' ./execution/stagedsync
 ```
 
 The three-block test drives the calculator, asynchronous writer and reopened MDBX archive on both trie variants. It checks the missing middle height, the retained successor, and all three recovered proofs against independent reference commitments. Only the test replay enables per-block computation. Production batching and observer settings are unchanged.
+
+## Stage 2E.5 parallel execution validation
+
+Only tests configure the private execution observer. In applying-blocks mode with commitment enabled, the calculator holds up to 16 owned captures per ExecV3 invocation. The calculator can finish before receipt and block access list validation. ExecV3 waits for the calculator and apply loop to stop, checks the execution outcome and runs its final checks before passing any captures to the sink.
+
+- An invalid block anywhere in the batch discards all its captures, including earlier successful blocks and any speculative successors. Execution errors, cancellation observed before release and finalization failures also suppress delivery. Fork validation and execution without commitments skip capture.
+- A successful resumable batch may release captures through the last applied height. Capture errors, overflow or a record past that boundary yield one sink error and no records. The execution verdict is independent of the sink. This limit can be reached during long sync batches and does not change how Erigon schedules them.
+- The sink checks readiness at delivery. A saturated writer may accept only a prefix. Check Close and recover gaps using the durable checkpoint. Receipt checking depends on normal execution settings. Delivery precedes the caller's database commit and records are still provisional until canonical finality.
+
+```bash
+go test -race -count=3 -run '^TestCapture(AfterParallelValidation|RejectedBatch|FailureIsProvisional|BatchLimits)$' ./execution/stagedsync
+```
+
+The Amsterdam fixture holds the state root constant while independently corrupting the receipt root and adding a phantom account to the block access list. A separate three-block test delays the middle receipt verdict until the third block reaches engine finalization. The valid control delivers three independently verified proofs. The rejected run delivers none. This test establishes that later execution ran, without assuming that the calculator finished its third proof before rejection.

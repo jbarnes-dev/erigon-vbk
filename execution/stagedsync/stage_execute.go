@@ -89,6 +89,8 @@ type ExecuteBlockCfg struct {
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
+	// Test-only sink for provisional account proofs from applied batches.
+	capture *accountObserver
 
 	// balSink, when set, receives the BAL derived from each executed block's
 	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay

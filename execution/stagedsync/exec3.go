@@ -252,6 +252,9 @@ func ExecV3(ctx context.Context,
 		},
 		workerCount: cfg.syncCfg.ExecWorkerCount,
 	}
+	if isApplyingBlocks && cfg.capture != nil && !cfg.discardCommitment {
+		pe.captures = new(captureBatch)
+	}
 	pe.lastCommittedTxNum.Store(inputTxNum)
 	// blockNum is the next block to execute (from doms.BlockNum()), so the last
 	// committed block is blockNum-1. LogCommitments uses Add to accumulate deltas
@@ -289,6 +292,9 @@ func ExecV3(ctx context.Context,
 
 	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
 		lastHeader, shouldReportToTxPool, logPrefix, logger)
+	if pe.captures != nil && execErr == nil && ctx.Err() == nil {
+		pe.captures.release(cfg.capture, out.lastCommittedBlockNum)
+	}
 	return finalizeExecV3Outcome(out, execErr)
 }
 
