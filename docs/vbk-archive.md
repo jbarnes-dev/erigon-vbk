@@ -410,3 +410,23 @@ go test -race -count=3 -run '^TestCaptureReceipt' ./execution/stagedsync
 ```
 
 The parallel execution tests independently change the receipt root, logs bloom and block access list while preserving the state root. Both trie variants must reject an incorrect block access list even when receipt checks are off. The enabled controls verify proof delivery and the missing-account error path. A separate observer test covers genesis and the Byzantium boundary.
+
+## Stage 2E.11 execution limits and resume
+
+A successful execution cycle can leave a proof gap. The 16-record limit applies to eligible captures in one ExecV3 invocation. When the next eligible capture exceeds that limit, a successful invocation reports one observer error and releases no proofs from that batch. Execution can continue and commit its state. A new invocation starts with an empty capture buffer. It does not recover earlier gaps. Check the writer and the published checkpoint, and backfill missing heights before advancing.
+
+```bash
+go test -race -count=3 -run '^TestCaptureExecutionLimits$' ./execution/stagedsync
+```
+
+The test runs both trie variants over 35 synthetic blocks. A block-start contract writes the block number to slot zero, giving each block a different reference root. The fixture enables per-block commitment calculation and uses the initial sync cycle. After each loop limit, the caller flushes and commits the execution transaction. Fresh shared domains on the same database read the saved commitment and transaction index to resume execution.
+
+| Loop limit | Executed ranges | Proofs delivered per invocation |
+| --- | --- | --- |
+| 16 | 1–16, 17–32, 33–35 | 16, 16, 3 |
+| 17 | 1–17, 18–34, 35 | 0, 0, 1 |
+| 33 | 1–33, 34–35 | 0, 2 |
+
+A final read verifies the stored value, commitment position and absence of further work. Separate cases reject a corrupted final receipt root with no sink callbacks and exercise a simulated Byzantium boundary where only the final 16 blocks qualify. An Amsterdam fixture checks that only a full execution delivers a proof when compared with three seeded mid-block resume points.
+
+These tests inject a block source and use a recording observer. They do not run the production stage loop, restart the process or recover the archive automatically. Byte-budget stops and coalesced commitment behavior need separate coverage. Production capture and retention settings are unchanged.
