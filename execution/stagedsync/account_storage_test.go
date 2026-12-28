@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -346,4 +347,156 @@ func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*a
 			}
 		}()
 	}
+}
+
+func TestCaptureAccountProofBAL(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		legacy, window, disabled bool
+		change                   func(*blockResult)
+	}{
+		{name: "legacy", legacy: true},
+		{name: "isolated"},
+		{name: "window", window: true},
+		{name: "disabled", window: true, disabled: true},
+		{name: "rejected", window: true, change: func(r *blockResult) { r.Err = context.Canceled }},
+		{name: "partial", change: func(r *blockResult) { r.isPartial = true }},
+		{name: "missing header", change: func(r *blockResult) { r.Header = nil }},
+		{name: "wrong hash", change: func(r *blockResult) { r.BlockHash[0]++ }},
+		{name: "wrong root", change: func(r *blockResult) { r.StateRoot[0]++ }},
+		{name: "wrong transaction", change: func(r *blockResult) { r.lastTxNum++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setAheadFlags(t, true)
+			if tc.legacy {
+				t.Cleanup(statecfg.SetCommitmentV3(false))
+			}
+			ctx := t.Context()
+			_, rt, ref := setupStepTest(t)
+			db, tx, sd := setupStepTest(t)
+			ref.SetDeferCommitmentUpdates(false)
+			sd.SetDeferCommitmentUpdates(true)
+			target := common.Address{1}
+			addr := accounts.InternAddress(target)
+			slot := common.Hash{2}
+			key := accounts.InternKey(slot)
+			value := uint256.NewInt(42)
+			acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(9), CodeHash: accounts.EmptyCodeHash}
+			require.NoError(t, ref.DomainPut(kv.AccountsDomain, rt, target[:], accounts.SerialiseV3(&acc), 1, nil))
+			require.NoError(t, ref.DomainPut(kv.StorageDomain, rt, append(bytes.Clone(target[:]), slot[:]...), value.Bytes(), 1, nil))
+			raw, err := ref.ComputeCommitment(ctx, rt, true, 1, 1, "", nil)
+			require.NoError(t, err)
+			root := common.BytesToHash(raw)
+			hash, parent := common.Hash{3}, common.Hash{4}
+			window := uint64(2)
+			if tc.window {
+				window = 1
+				sd.SavePastChangesetAccumulator(hash, 1, &changeset.StateChangeSet{})
+			}
+			cc, out := newAheadCalculator(t, sd, db, window)
+			putSeedAccount(t, sd, tx, addr, 1)
+			var record *accountCapture
+			if !tc.disabled {
+				cc.observer = &accountObserver{address: target, receive: func(c *accountCapture, err error) {
+					require.NoError(t, err)
+					require.Nil(t, record)
+					record = c
+				}}
+			}
+			bal := oneAccountBAL(addr, acc.Balance)
+			bal[0].StorageChanges = []types.SlotChanges{{Slot: key, Changes: []*types.StorageChange{{Index: 0, Value: *value}}}}
+			cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hash, firstTxNum: 1, lastTxNum: 1, stateRoot: root, bal: bal})
+			ws := newWS()
+			v := state.Version{TxIndex: 0}
+			ws.nonce(addr, v, 1).bal(addr, v, acc.Balance).stor(addr, key, v, *value)
+			cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hash, 1, &chain.Rules{}, ws.build()))
+			require.True(t, cc.computedAhead[1], "results: %v", len(out))
+			require.Nil(t, record)
+			require.Equal(t, tc.window, sd.GetCommitmentContext().HasPendingUpdate())
+			result := &blockResult{BlockNum: 1, Header: &types.Header{ParentHash: parent}, BlockHash: hash, StateRoot: root, lastTxNum: 1}
+			if tc.change != nil {
+				tc.change(result)
+			}
+			cc.handleMessage(ctx, result)
+			require.Empty(t, cc.pending)
+			require.Empty(t, cc.computedAhead)
+			require.NoError(t, cc.computeErr)
+			if tc.window {
+				require.Empty(t, out)
+			} else {
+				require.Len(t, out, 1)
+				require.Equal(t, raw, (<-out).rootHash)
+			}
+			require.Equal(t, tc.window && result.Err == nil, sd.GetCommitmentContext().HasPendingUpdate())
+			if tc.change != nil || tc.disabled {
+				require.Nil(t, record)
+				return
+			}
+			require.NotNil(t, record)
+			require.Equal(t, parent, record.parent)
+			require.Equal(t, hash, record.hash)
+			require.Equal(t, map[common.Hash]common.Hash{crypto.Keccak256Hash(slot[:]): value.Bytes32()}, record.words)
+			require.NoError(t, trie.VerifyAccountProof(root, record.proof))
+		})
+	}
+}
+
+func TestCaptureQueuedBALDeletion(t *testing.T) {
+	setAheadFlags(t, true)
+	ctx := t.Context()
+	db, tx, sd := setupStepTest(t)
+	_, rt, ref := setupStepTest(t)
+	ref.SetDeferCommitmentUpdates(false)
+	sd.SetDeferCommitmentUpdates(true)
+	cc, out := newAheadCalculator(t, sd, db, 3)
+	target := common.Address{1}
+	addr := accounts.InternAddress(target)
+	slot := common.Hash{2}
+	storageKey := append(bytes.Clone(target[:]), slot[:]...)
+	putSeedAccount(t, sd, tx, addr, 1)
+	var records []*accountCapture
+	cc.observer = &accountObserver{address: target, receive: func(c *accountCapture, err error) {
+		require.NoError(t, err)
+		records = append(records, c)
+	}}
+	var results []*blockResult
+	for i, word := range []uint64{42, 0} {
+		n := uint64(i + 1)
+		hash := common.Hash{byte(n)}
+		acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(n + 7), CodeHash: accounts.EmptyCodeHash}
+		data := accounts.SerialiseV3(&acc)
+		require.NoError(t, ref.DomainPut(kv.AccountsDomain, rt, target[:], data, n, nil))
+		value := uint256.NewInt(word)
+		if word == 0 {
+			require.NoError(t, ref.DomainDel(kv.StorageDomain, rt, storageKey, n, nil))
+		} else {
+			require.NoError(t, ref.DomainPut(kv.StorageDomain, rt, storageKey, value.Bytes(), n, nil))
+		}
+		raw, err := ref.ComputeCommitment(ctx, rt, true, n, n, "", nil)
+		require.NoError(t, err)
+		root := common.BytesToHash(raw)
+		bal := oneAccountBAL(addr, acc.Balance)
+		bal[0].StorageChanges = []types.SlotChanges{{Slot: accounts.InternKey(slot), Changes: []*types.StorageChange{{Index: 0, Value: *value}}}}
+		cc.handleBlockRequest(ctx, &blockRequest{blockNum: n, blockHash: hash, firstTxNum: n, lastTxNum: n, stateRoot: root, bal: bal})
+		results = append(results, &blockResult{BlockNum: n, BlockHash: hash, Header: &types.Header{ParentHash: common.Hash{byte(i)}}, StateRoot: root, lastTxNum: n})
+		if n == 1 {
+			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, target[:], data, n, nil))
+			require.NoError(t, sd.DomainPut(kv.StorageDomain, tx, storageKey, value.Bytes(), n, nil))
+		}
+	}
+	require.Empty(t, records)
+	for i, r := range results {
+		require.True(t, cc.computedAhead[r.BlockNum])
+		require.Len(t, out, 1)
+		require.Equal(t, r.StateRoot[:], (<-out).rootHash)
+		cc.handleMessage(ctx, r)
+		require.Len(t, records, i+1)
+	}
+	for i, c := range records {
+		require.Equal(t, results[i].BlockHash, c.hash)
+		require.NoError(t, trie.VerifyAccountProof(results[i].StateRoot, c.proof))
+	}
+	hashed := crypto.Keccak256Hash(slot[:])
+	require.Equal(t, map[common.Hash]common.Hash{hashed: uint256.NewInt(42).Bytes32()}, records[0].words)
+	require.Equal(t, map[common.Hash]common.Hash{hashed: {}}, records[1].words)
 }

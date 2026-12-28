@@ -127,7 +127,7 @@ The test logs whether branches are pending after each calculation. If they are p
 
 ## Stage 2C.4 observing a verified incremental fold
 
-The calculator has a synchronous observer for complete, root-checked incremental folds. Only tests install it. The observer runs before the calculator releases the current version map. A matching root alone does not establish canonicality. Batches can skip heights and compute-ahead uses another path.
+The calculator has a synchronous observer for complete, root-checked incremental folds. Only tests install it. The observer runs before the calculator releases the current version map. A matching root alone does not establish canonicality. Batches can skip heights. See Stage 2E.3 for compute-ahead.
 
 When branches are pending, CapturePendingAccountProof requires the matching nonzero block hash, height, state root and pinned reader. Its temporary reader consults v3 branch deltas or merges matching legacy writes into private scratch space. It borrows the pending data only while the calculator owns it. It never flushes or takes the executor's update. The original CaptureAccountProof still refuses pending branches.
 
@@ -280,3 +280,15 @@ export_key=0x6a711c282d4e86c0baa22902fef072bbdbefc14dbc561c3514748deb19940406
 Use 1–128 consecutive finalized heights at or after deployment and up to 64 full 32-byte slot keys. Omit keys for account-only checks. The result reports `first`, `last`, `accounts` and total `slots` compared. Shadow stops at the first failure.
 
 For each height, the command compares the archived header to the numbered source header, verifies local proof paths and reads the source header again after eth_getProof. Adjacent sampled headers must link. The returned proof fields must agree, including values, key order and ordered proof nodes. Address case is ignored. An individual backfill range can pass even if health fails. This checks only requested paths and does not run the Keeper serializer or establish uninterrupted history. A damaged path requires separate investigation and repair.
+
+## Stage 2E.3 provisional capture during compute-ahead
+
+Only tests install the observer. For a block computed ahead from its block access list (BAL), the calculator waits for a complete execution result with a header and no execution error. The block hash, expected root and last transaction number must match the verified request. The result supplies the parent hash. The calculator reads the proof and storage words from the same pinned BAL view before starting the next block. It leaves any pending commitment writes for the normal changeset flush.
+
+The apply loop can still reject receipts or the BAL after this callback. Treat captures as provisional until canonical finality and storage-root verification. Rejected execution results and partial blocks are skipped. Incremental folds also skip partial blocks at a batch boundary and on explicit compute requests. A batch can omit intermediate heights. Debug BAL shadow recomputation skips compute-ahead capture. Check continuity and fill gaps before advancing the archive.
+
+```bash
+go test -race -count=1 -run '^Test(Capture|ComputeAhead)' ./execution/stagedsync
+```
+
+An offline Web3 replay with VerusBridgeKeeper b2a8541 compared a recorded etherone request for imported end 18474600 through block 18475023 with a disposable native archive. Both export sets had one transfer. The complete serialized responses matched across archive reopen, including partial transaction proofs of 5934 and 5722 bytes. Altering one storage proof node changed the first serialized proof. This single historical comparison leaves live RPC routing and verusd acceptance untested.

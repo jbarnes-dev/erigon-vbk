@@ -28,12 +28,26 @@ type accountCapture struct {
 	words  map[common.Hash]common.Hash
 }
 
+// Execution supplies the parent after compute-ahead. Only accept the result
+// for the request that installed the current BAL reader.
+func (pb *pendingBlock) matchesVerifiedBAL(r *blockResult) bool {
+	return pb != nil && pb.verifiedAhead && !r.isPartial && r.Header != nil &&
+		pb.req.blockHash == r.BlockHash && pb.req.stateRoot == r.StateRoot && pb.req.lastTxNum == r.lastTxNum
+}
+
+func (cc *commitmentCalculator) observeAccount(ctx context.Context, t commitTarget) {
+	o := cc.observer
+	if o.ready == nil || o.ready(t.blockNum) {
+		o.receive(cc.captureAccount(ctx, t, o.address))
+	}
+}
+
 func (cc *commitmentCalculator) captureAccount(ctx context.Context, t commitTarget, target common.Address) (*accountCapture, error) {
-	vm := cc.asOfReader.cur
-	if vm == nil {
+	sdc := cc.doms.GetCommitmentContext()
+	reader, ok := sdc.StateReader().(*asOfStateReader)
+	if !ok || reader.cur == nil || reader.curTxNum != t.lastTxNum {
 		return nil, errors.New("account capture: no block version map")
 	}
-	sdc := cc.doms.GetCommitmentContext()
 	var proof *accounts.AccProofResult
 	var err error
 	if sdc.HasPendingUpdate() {
@@ -44,7 +58,7 @@ func (cc *commitmentCalculator) captureAccount(ctx context.Context, t commitTarg
 	if err != nil {
 		return nil, err
 	}
-	words, err := captureStorageWords(vm, t.lastTxNum, target)
+	words, err := captureStorageWords(reader.cur, t.lastTxNum, target)
 	if err != nil {
 		return nil, err
 	}

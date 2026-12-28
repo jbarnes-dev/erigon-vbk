@@ -45,9 +45,10 @@ type commitComputeRequest struct{}
 // pendingBlock is a blockRequest the calculator has received but not yet
 // computed, together with the mode selected for it.
 type pendingBlock struct {
-	req    *blockRequest
-	mode   calcMode
-	failed bool
+	req           *blockRequest
+	mode          calcMode
+	failed        bool
+	verifiedAhead bool // binds the verified BAL to this request even if pending[n] is replaced
 	// txSeen: the exec loop saves this execution's changeset before the block's
 	// first txResult, replacing one an earlier execution left under the same hash.
 	txSeen bool
@@ -507,6 +508,9 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			if dbg.BALShadowCompute {
 				cc.shadowCrossCheck(ctx, r)
 			} else {
+				if cc.observer != nil && cc.pending[r.BlockNum].matchesVerifiedBAL(r) {
+					cc.observeAccount(ctx, targetOf(r))
+				}
 				cc.clearTouched()
 			}
 		case cc.perBlockCompute(r.BlockNum):
@@ -697,6 +701,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 			return
 		}
 	}
+	pb.verifiedAhead = true
 	cc.computedAhead[req.blockNum] = true
 	cc.balRoots[req.blockNum] = rh
 	computedAheadCount.Add(1)
@@ -861,6 +866,7 @@ func (cc *commitmentCalculator) shouldComputeOnRequest() bool {
 // commitTarget is the block identity a compute needs; a mid-block checkpoint has
 // no StateRoot, so it carries a zero one and never sets checkRoot.
 type commitTarget struct {
+	isPartial  bool
 	blockNum   uint64
 	blockHash  common.Hash
 	parentHash common.Hash
@@ -870,7 +876,7 @@ type commitTarget struct {
 }
 
 func targetOf(br *blockResult) commitTarget {
-	t := commitTarget{blockNum: br.BlockNum, blockHash: br.BlockHash, lastTxNum: br.lastTxNum, stateRoot: br.StateRoot, parent: br.parentState}
+	t := commitTarget{isPartial: br.isPartial, blockNum: br.BlockNum, blockHash: br.BlockHash, lastTxNum: br.lastTxNum, stateRoot: br.StateRoot, parent: br.parentState}
 	if br.Header != nil {
 		t.parentHash = br.Header.ParentHash
 	}
@@ -987,8 +993,8 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	if !m.midBlock {
 		cc.lastComputedBlock = t.blockNum
 		cc.hasComputed = true
-		if cc.observer != nil && m.checkRoot && !mismatch && (cc.observer.ready == nil || cc.observer.ready(t.blockNum)) {
-			cc.observer.receive(cc.captureAccount(ctx, t, cc.observer.address))
+		if cc.observer != nil && !t.isPartial && m.checkRoot && !mismatch {
+			cc.observeAccount(ctx, t)
 		}
 		if m.checkRoot && !mismatch && commitmentdb.ParentReadsWanted() {
 			cc.noteVerified(t)

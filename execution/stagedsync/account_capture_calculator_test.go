@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -177,6 +178,47 @@ func TestCaptureAccountProofCalculatorSkipsUnverified(t *testing.T) {
 				require.Len(t, out, 1)
 				require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
 			}
+		})
+	}
+}
+
+func TestCaptureSkipsPartialBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		window uint64
+	}{{"boundary", 2}, {"on request", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			setAheadFlags(t, false)
+			dbg.BatchCommitments = true
+			ctx := t.Context()
+			db, tx, sd := setupStepTest(t)
+			_, refTx, ref := setupStepTest(t)
+			ref.SetDeferCommitmentUpdates(false)
+			target := common.Address{1}
+			acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(7), CodeHash: accounts.EmptyCodeHash}
+			data := accounts.SerialiseV3(&acc)
+			require.NoError(t, ref.DomainPut(kv.AccountsDomain, refTx, target[:], data, 1, nil))
+			raw, err := ref.ComputeCommitment(ctx, refTx, true, 1, 1, "", nil)
+			require.NoError(t, err)
+			sd.SetDeferCommitmentUpdates(true)
+			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, target[:], data, 1, nil))
+			cc, out := newAheadCalculator(t, sd, db, tc.window)
+			cc.observer = &accountObserver{address: target, receive: func(*accountCapture, error) { t.Fatal("partial batch reached capture") }}
+			hash := common.Hash{2}
+			writes := nonceBalanceWrites(accounts.InternAddress(target), acc.Nonce, acc.Balance)
+			cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hash, 1, &chain.Rules{}, writes))
+			result := newTestBlockResult(1, hash, 1, true)
+			result.StateRoot = common.BytesToHash(raw)
+			cc.handleMessage(ctx, result)
+			if tc.window == 3 {
+				require.False(t, cc.hasComputed)
+				cc.handleMessage(ctx, &commitComputeRequest{})
+				require.Len(t, out, 1)
+				require.Equal(t, raw, (<-out).rootHash)
+			}
+			require.True(t, cc.hasComputed)
+			require.NoError(t, cc.computeErr)
+			require.Empty(t, out)
 		})
 	}
 }
