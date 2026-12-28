@@ -148,7 +148,7 @@ func TestCaptureExecutionLimits(t *testing.T) {
 type captureCycle struct {
 	to, firstProof uint64
 	tinyBudget     bool
-	wrongRoot      uint64 // inject an invalid header and roll this cycle back
+	wrongRoot      uint64 // inject a bad root here. Set to=0 for a rejected cycle.
 }
 
 func TestCaptureByteBudget(t *testing.T) {
@@ -272,9 +272,32 @@ func runCaptureCycles(t *testing.T, fx *resumeBALFixture, blocks []*types.Block,
 		if cycle.wrongRoot != 0 {
 			invalidateCaptureRoot(src, start, cycle.wrongRoot)
 		}
-		out, err := ExecV3(ctx, cfg, domains, rw, stages.ModeApplyingBlocks, true, "limit", rng, src, logger)
+		var source blockSource = src
+		runCfg := cfg
+		withBAL := blocks[0].BlockAccessListSidecar() != nil
+		if withBAL {
+			balSrc := captureBALSource{multiBlockSource: src}
+			if cycle.tinyBudget {
+				balSrc.dispatched = make(chan struct{})
+				runCfg.engine = &captureDispatchEngine{Engine: cfg.engine, dispatched: balSrc.dispatched}
+			}
+			source = balSrc
+		}
+		before := ComputedAheadCountForTest()
+		out, err := ExecV3(ctx, runCfg, domains, rw, stages.ModeApplyingBlocks, true, "limit", rng, source, logger)
 		require.NoError(t, err)
-		if cycle.wrongRoot != 0 {
+		if withBAL && to != 0 {
+			ahead := ComputedAheadCountForTest() - before
+			if cycle.tinyBudget {
+				require.GreaterOrEqual(t, src.i, 4)
+				require.Equal(t, int64(2), ahead)
+			} else {
+				// Heights 1–3 precede the changeset window. Inside the
+				// window scheduling can select the incremental path.
+				require.GreaterOrEqual(t, ahead, 4-int64(from))
+			}
+		}
+		if to == 0 {
 			require.NotNil(t, out.verdict)
 			require.ErrorIs(t, out.verdict, ErrWrongTrieRoot)
 			require.Equal(t, cycle.wrongRoot, out.verdict.Number)
@@ -323,7 +346,7 @@ func runCaptureCycles(t *testing.T, fx *resumeBALFixture, blocks []*types.Block,
 	from := uint64(1)
 	for _, cycle := range cycles {
 		run(from, cycle)
-		if cycle.wrongRoot == 0 {
+		if cycle.to != 0 {
 			from = cycle.to + 1
 		}
 	}

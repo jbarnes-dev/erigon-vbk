@@ -450,3 +450,17 @@ In batch mode, a reorg depth of two places the changeset window at heights 10–
 The table lists captured proof heights. In the last row, the execution loop allows one extra block to catch up. The fixture has no block access list sidecar, so this checks stop deferral only. The test also corrupts the block 9 state root, relinks the remaining headers and verifies that rejection suppresses all callbacks. Retrying the original range after rollback yields the expected proofs.
 
 A gap in proof heights can occur without capture overflow. Use the published checkpoint and canonical backfill to establish coverage. This fixture tests the byte-limit decision with a deliberately small budget. It does not measure resident memory, tune production settings or enable capture.
+
+## Stage 2E.13 BAL compute-ahead at a byte stop
+
+```bash
+go test -race -count=3 -run '^TestCaptureBALByteBudget$' ./execution/stagedsync
+```
+
+This six-block Amsterdam fixture supplies the decoded block access list to the commitment calculator and the corresponding sidecar to execution validation. It uses the production assembler's first list as a template. Each synthetic block changes the system contract's slot zero to the block number. The fixture updates that entry, commits the list hash in the header and links each child to its new parent. Reference state roots come from the independent allocation calculation used in Stage 2E.11.
+
+The normal-budget run checks captures 1–6. With a one-byte budget, block 1 waits in finalization until the dispatcher has sent block 3 to both queues. The catch-up block is 2. The calculator must report exactly two successful compute-ahead operations. Only proofs 1 and 2 may reach the sink. The caller flushes and commits, then reopens the execution transaction and checks the saved position at block 2, transaction 5. The resumed run must deliver proofs 3–6.
+
+A second case puts a wrong state root at block 3 and relinks its descendants. That queued request must leave the first cycle successful. The resumed cycle must reject block 3 without releasing captures. After rollback, retrying with the original headers must deliver the complete suffix.
+
+These tests use both trie variants and a recording observer. They cover a synthetic byte stop and same-database resume. They do not exercise a process restart, continuous ingestion or a live consensus client. Production capture remains disabled.
