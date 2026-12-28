@@ -37,13 +37,15 @@ func TestLaunchArchive(t *testing.T) {
 		p := f.Proof
 		p.StorageProof = nil
 		require.Error(t, save(ctx, db, f.Header, p, nil))
+		batch, err := storageNodes(p.StorageHash, f.Slots)
+		require.NoError(t, err)
 		bad := f.Header
 		bad.StateRoot[0] ^= 1
-		require.Error(t, save(ctx, db, bad, p, f.Slots))
-		_, err := prove(ctx, db, height, keys)
+		require.Error(t, save(ctx, db, bad, p, batch))
+		_, err = prove(ctx, db, height, keys)
 		require.Error(t, err)
 
-		require.NoError(t, save(ctx, db, f.Header, p, f.Slots))
+		require.NoError(t, save(ctx, db, f.Header, p, batch))
 		require.NoError(t, save(ctx, db, f.Header, p, nil))
 		stats, err := archiveStats(ctx, db)
 		require.NoError(t, err)
@@ -153,9 +155,9 @@ func TestFinalizedBackfill(t *testing.T) {
 	}))
 	defer server.Close()
 	n := uint64(h.Number)
-	require.Error(t, backfill(ctx, db, server.URL, n, n+1))
-	require.NoError(t, backfill(ctx, db, server.URL, n, n))
-	require.NoError(t, backfill(ctx, db, server.URL, n, n))
+	require.Error(t, backfill(ctx, db, server.URL, n, n+1, false))
+	require.NoError(t, backfill(ctx, db, server.URL, n, n, true))
+	require.NoError(t, backfill(ctx, db, server.URL, n, n, true))
 	got, err := prove(ctx, db, n, []common.Hash{key})
 	require.NoError(t, err)
 	require.Equal(t, "0x1", got.StorageProof[0].Value.String())

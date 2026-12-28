@@ -98,17 +98,9 @@ func storageNodes(root common.Hash, slots map[common.Hash]common.Hash) (map[comm
 	return out, nil
 }
 
-func save(ctx context.Context, db kv.RwDB, h header, p accounts.AccProofResult, slots map[common.Hash]common.Hash) error {
+func save(ctx context.Context, db kv.RwDB, h header, p accounts.AccProofResult, batch map[common.Hash][]byte) error {
 	if err := checkAccount(h, &p); err != nil {
 		return err
-	}
-	var batch map[common.Hash][]byte
-	if slots != nil {
-		var err error
-		batch, err = storageNodes(p.StorageHash, slots)
-		if err != nil {
-			return err
-		}
 	}
 	return db.Update(ctx, func(tx kv.RwTx) error {
 		n := uint64(h.Number)
@@ -153,6 +145,20 @@ func save(ctx context.Context, db kv.RwDB, h header, p accounts.AccProofResult, 
 	})
 }
 
+func nodeReader(tx kv.Tx) func([]byte) ([]byte, error) {
+	return func(hash []byte) ([]byte, error) {
+		b, err := tx.GetOne(nodes, hash)
+		if err != nil || b == nil {
+			return nil, err
+		}
+		if crypto.Keccak256Hash(b) != common.BytesToHash(hash) {
+			return nil, fmt.Errorf("corrupt node %x", hash)
+		}
+		// MDBX owns the original buffer until the read transaction ends.
+		return bytes.Clone(b), nil
+	}
+}
+
 func prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
 	var p accounts.AccProofResult
 	err := db.View(ctx, func(tx kv.Tx) error {
@@ -163,17 +169,7 @@ func prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (
 		if r == nil {
 			return fmt.Errorf("block %d is not archived", height)
 		}
-		read := func(hash []byte) ([]byte, error) {
-			b, err := tx.GetOne(nodes, hash)
-			if err != nil || b == nil {
-				return nil, err
-			}
-			if crypto.Keccak256Hash(b) != common.BytesToHash(hash) {
-				return nil, fmt.Errorf("corrupt node %x", hash)
-			}
-			// MDBX owns the original buffer until the read transaction ends.
-			return bytes.Clone(b), nil
-		}
+		read := nodeReader(tx)
 		p = r.Proof
 		accountKey := crypto.Keccak256Hash(delegator[:])
 		path, _, err := witness.ProofFromReader(read, r.Header.StateRoot[:], accountKey[:])

@@ -85,7 +85,7 @@ func inventory(ctx context.Context, c *rpc.Client, h header) (map[common.Hash]co
 	return nil, errors.New("storage exceeds 128 pages")
 }
 
-func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64) error {
+func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, incremental bool) error {
 	h, err := getHeader(ctx, c, n)
 	if err != nil {
 		return err
@@ -111,17 +111,43 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64) error {
 	if err := checkAccount(h, &p); err != nil {
 		return err
 	}
+	var previous *record
 	var known bool
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var err error
 		known, err = tx.Has(versions, p.StorageHash[:])
+		if err == nil && !known && incremental {
+			previous, err = load(tx, n-1)
+		}
 		return err
 	}); err != nil {
 		return err
 	}
-	var slots map[common.Hash]common.Hash
-	if !known {
-		slots, err = inventory(ctx, c, h)
+	var batch map[common.Hash][]byte
+	if previous != nil {
+		if previous.Header.Hash != h.ParentHash {
+			return errors.New("archived parent mismatch")
+		}
+		writes, err := traceWrites(ctx, c, h)
+		if err != nil {
+			return err
+		}
+		// Removing a leaf can collapse a branch and require an unexpanded sibling.
+		if !hasDeletion(writes) {
+			batch, err = updateBatch(ctx, db, previous.Proof.StorageHash, p.StorageHash, writes)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "incremental %d slots=%d nodes=%d\n", n, len(writes), len(batch))
+		}
+	}
+	if !known && batch == nil {
+		fmt.Fprintf(os.Stderr, "inventory %d\n", n)
+		slots, err := inventory(ctx, c, h)
+		if err != nil {
+			return err
+		}
+		batch, err = storageNodes(p.StorageHash, slots)
 		if err != nil {
 			return err
 		}
@@ -133,10 +159,10 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64) error {
 	if again != h {
 		return errors.New("header changed during capture")
 	}
-	return save(ctx, db, h, p, slots)
+	return save(ctx, db, h, p, batch)
 }
 
-func backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64) error {
+func backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64, incremental bool) error {
 	c, err := rpc.DialHTTP(url, log.New())
 	if err != nil {
 		return err
@@ -157,7 +183,7 @@ func backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64) er
 		return errors.New("require deployed delegator and finalized successor")
 	}
 	for n := start; n <= end; n++ {
-		if err := capture(ctx, c, db, n); err != nil {
+		if err := capture(ctx, c, db, n, incremental); err != nil {
 			return fmt.Errorf("block %d: %w", n, err)
 		}
 		fmt.Fprintf(os.Stderr, "covered %d\n", n)
@@ -168,9 +194,10 @@ func backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64) er
 func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
+	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] stats | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
 	}
 	db, err := openArchive(ctx, *path)
 	if err != nil {
@@ -200,7 +227,7 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return backfill(ctx, db, *url, n, end)
+		return backfill(ctx, db, *url, n, end, *incremental)
 	case "proof":
 		keys := make([]common.Hash, flag.NArg()-2)
 		for i, arg := range flag.Args()[2:] {

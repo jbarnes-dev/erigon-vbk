@@ -63,3 +63,20 @@ Run `./build/bin/vbk-archive -db "$dir" stats | jq` with the same directory used
 * `page_bytes` counts live MDBX leaf, branch and overflow pages per table. It includes keys and page slack. Free space and database metadata are outside this total.
 
 For only the five heights above, the Python reference predicts 5 Heights, 4 Versions and 6,493 Nodes with 501,879 node value bytes. Repeat the launch backfill and check that counts and value bytes stay constant. The pilot uses 16 MiB growth increments. Previously allocated space may remain in an existing database.
+
+## Experimental incremental backfill
+
+Run the following from the fork root with a trusted Erigon endpoint in VBK_RPC. This uses a new pilot database and leaves the original archive unchanged.
+
+```bash
+dir=$(mktemp -d "$HOME/vbk-incremental.XXXXXXXX")
+echo "$dir"
+./build/bin/vbk-archive -db "$dir" -rpc "$VBK_RPC" -incremental backfill 24575357 24575358
+./build/bin/vbk-archive -db "$dir" stats
+```
+
+The first height uses a storage inventory. The second should report 11 net writes and 50 new storage nodes. Expect 111095 unique account and storage nodes with 8110152 encoded bytes across both heights.
+
+The default backfill still scans each new root. With -incremental, an unknown root and an archived parent trigger eth_getBlockByHash and debug_traceBlockByHash with prestateTracer in diff mode. This replays the entire block. The command checks transaction order, merges repeated writes and loads the prior paths for changed keys from MDBX. Both storage roots must match. New nodes and the height commit together. Existing roots need no trace. Missing predecessors and net deletions use full inventory, since removing a leaf may require resolving a sibling. Trace errors and root mismatches stop before committing the affected height. Repeating without -incremental uses the original inventory path.
+
+The command still needs historical account proofs. Keep Erigon commitment history enabled. Capturing changes during execution and handling unwinds are separate work.

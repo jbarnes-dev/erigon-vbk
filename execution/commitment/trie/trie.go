@@ -841,6 +841,16 @@ func (t *Trie) RLPEncode() ([][]byte, error) {
 // RLPDecode reconstructs a trie from RLP-encoded nodes produced by RLPEncode.
 // The first element must be the root node.
 func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
+	return decodeRLPTrie(encodedNodes, false)
+}
+
+// RLPDecodeStorage decodes root-first storage paths with word leaves.
+// Hash references outside the supplied paths stay unresolved.
+func RLPDecodeStorage(encodedNodes [][]byte) (*Trie, error) {
+	return decodeRLPTrie(encodedNodes, true)
+}
+
+func decodeRLPTrie(encodedNodes [][]byte, storage bool) (*Trie, error) {
 	if len(encodedNodes) == 0 {
 		return New(common.Hash{}), nil
 	}
@@ -869,7 +879,7 @@ func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
 	}
 
 	// Resolve all HashNodes by looking them up in the map
-	resolved, err := resolveHashNodes(rootNode, nodeMap /* insideStorageTree */, false)
+	resolved, err := resolveHashNodes(rootNode, nodeMap, storage)
 	if err != nil {
 		return nil, err
 	}
