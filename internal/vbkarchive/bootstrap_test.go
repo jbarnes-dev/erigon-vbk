@@ -187,6 +187,8 @@ func TestBootstrapBeyondAdvanceLimit(t *testing.T) {
 		db, err := Open(ctx, dir)
 		require.NoError(t, err)
 		defer db.Close()
+		require.NoError(t, Enqueue(ctx, db, chain[0], &f.Proof, f.Slots))
+		require.NoError(t, Enqueue(ctx, db, tip, &f.Proof, nil))
 		require.NoError(t, RepairInventory(ctx, db, f.Header, &f.Proof, f.Slots))
 		// All synthetic heights share one account path and storage inventory.
 		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
@@ -208,7 +210,9 @@ func TestBootstrapBeyondAdvanceLimit(t *testing.T) {
 		}))
 		_, err = Advance(ctx, db, client, 1)
 		require.ErrorContains(t, err, "gap exceeds 4096")
-		first, err := Bootstrap(ctx, db, client, 4096)
+		_, err = Bootstrap(ctx, db, client, 4096)
+		require.ErrorContains(t, err, "empty pending queue")
+		first, err := Recover(ctx, db, client, 4096)
 		require.NoError(t, err)
 		require.Equal(t, uint64(chain[4095].Number), first.Verified)
 		require.Zero(t, first.Finalized)
@@ -216,10 +220,22 @@ func TestBootstrapBeyondAdvanceLimit(t *testing.T) {
 	db, err := Open(ctx, dir)
 	require.NoError(t, err)
 	defer db.Close()
-	second, err := Bootstrap(ctx, db, client, 1)
+	checkCount := func(want uint64) {
+		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+			count, countErr := tx.Count(pending)
+			require.EqualValues(t, want, count)
+			return countErr
+		}))
+	}
+	_, err = Recover(ctx, interruptedWrite{db}, client, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	checkCount(2)
+	second, err := Recover(ctx, db, client, 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(tip.Number-1), second.Finalized)
+	checkCount(1)
 	last, err := Advance(ctx, db, client, 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(tip.Number), last)
+	checkCount(0)
 }

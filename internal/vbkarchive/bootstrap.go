@@ -2,6 +2,7 @@ package vbkarchive
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,16 @@ func readScan(tx kv.Tx) (scan, error) {
 // Bootstrap verifies an offline backfill in bounded batches. Only a complete
 // chain to the pinned finalized successor may publish a checkpoint.
 func Bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (BootstrapStatus, error) {
+	return bootstrap(ctx, db, client, limit, false)
+}
+
+// Recover permits pending candidates while verifying a backfilled range.
+// Keep intake stopped until the replacement checkpoint is committed.
+func Recover(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (BootstrapStatus, error) {
+	return bootstrap(ctx, db, client, limit, true)
+}
+
+func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, recoverPending bool) (BootstrapStatus, error) {
 	var status BootstrapStatus
 	if limit == 0 || limit > 4096 {
 		return status, errors.New("bootstrap limit must be 1 to 4096")
@@ -125,7 +136,7 @@ func Bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 		if readErr != nil {
 			return readErr
 		}
-		if queued != 0 {
+		if queued != 0 && !recoverPending {
 			return errors.New("bootstrap requires an empty pending queue")
 		}
 		if last.Number != 0 {
@@ -153,6 +164,11 @@ func Bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 			}
 		}
 		if complete {
+			if queued != 0 {
+				if retireErr := retireCovered(ctx, tx, uint64(parent.Number)); retireErr != nil {
+					return retireErr
+				}
+			}
 			if deleteErr := tx.Delete(progress, bootstrapKey); deleteErr != nil {
 				return deleteErr
 			}
@@ -175,4 +191,32 @@ func Bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 		}
 	}
 	return status, err
+}
+
+// Older archives may have more candidates than the current admission limit.
+// Remove only the verified prefix without collecting their keys in memory.
+func retireCovered(ctx context.Context, tx kv.RwTx, through uint64) error {
+	c, err := tx.RwCursor(pending)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	for {
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return cancelErr
+		}
+		key, _, readErr := c.First()
+		if readErr != nil || key == nil {
+			return readErr
+		}
+		if len(key) != 8+len(common.Hash{}) || binary.BigEndian.Uint64(key) < launchHeight {
+			return errors.New("invalid pending key")
+		}
+		if binary.BigEndian.Uint64(key) > through {
+			return nil
+		}
+		if deleteErr := c.DeleteCurrent(); deleteErr != nil {
+			return deleteErr
+		}
+	}
 }

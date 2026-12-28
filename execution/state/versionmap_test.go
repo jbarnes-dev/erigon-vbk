@@ -2956,3 +2956,18 @@ func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
 		})
 	}
 }
+
+func TestStorageKeysLimit(t *testing.T) {
+	vm := NewVersionMap(nil)
+	addr := accounts.InternAddress(common.Address{1})
+	for i := range 2 {
+		vm.WriteStorage(addr, accounts.InternKey(common.Hash{byte(i)}), Version{}, *uint256.NewInt(1), true)
+	}
+	keys, ok := vm.StorageKeysLimit(addr, 1)
+	require.False(t, ok)
+	require.Nil(t, keys)
+	keys, ok = vm.StorageKeysLimit(addr, 2)
+	require.True(t, ok)
+	require.Len(t, keys, 2)
+	require.ElementsMatch(t, keys, vm.StorageKeys(addr))
+}

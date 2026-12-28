@@ -36,9 +36,12 @@ func TestCaptureStorageWords(t *testing.T) {
 	vm.WriteStorage(accounts.InternAddress(common.Address{2}), key, state.Version{}, *uint256.NewInt(99), true)
 	slot := key.Value()
 	hashed := crypto.Keccak256Hash(slot[:])
-	first := captureStorageWords(vm, 12, target)
+	first, err := captureStorageWords(vm, 12, target)
+	require.NoError(t, err)
 	require.Equal(t, map[common.Hash]common.Hash{hashed: uint256.NewInt(9).Bytes32()}, first)
-	require.Equal(t, map[common.Hash]common.Hash{hashed: {}}, captureStorageWords(vm, 13, target))
+	second, err := captureStorageWords(vm, 13, target)
+	require.NoError(t, err)
+	require.Equal(t, map[common.Hash]common.Hash{hashed: {}}, second)
 	require.Equal(t, common.BytesToHash([]byte{9}), first[hashed])
 }
 
@@ -86,6 +89,16 @@ func testStorageCapture(t *testing.T) {
 	cc.forcePerBlockCompute = true
 	target := common.HexToAddress("0x71518580f36FeCEFfE0721F06bA4703218cD7F63")
 	addr := accounts.InternAddress(target)
+	queuePath := t.TempDir()
+	archive, openErr := vbkarchive.Open(ctx, queuePath)
+	require.NoError(t, openErr)
+	writer := newCaptureWriter(ctx, archive)
+	defer func() {
+		if archive != nil {
+			_ = writer.Close()
+			archive.Close()
+		}
+	}()
 	tree := trie.NewInMemoryTrie(nil)
 	for n := uint64(1); n <= uint64(len(storageSequence)); n++ {
 		height := start + n - 1
@@ -127,10 +140,13 @@ func testStorageCapture(t *testing.T) {
 		require.NoError(t, err)
 		root := common.BytesToHash(raw)
 		var record *accountCapture
-		cc.observer = &accountObserver{address: target, receive: func(c *accountCapture, err error) {
+		cc.observer = &accountObserver{address: target, ready: writer.ready, receive: func(c *accountCapture, err error) {
 			require.NoError(t, err)
 			require.Nil(t, record)
 			record = c
+			if n <= 4 {
+				writer.receive(c, nil)
+			}
 		}}
 		cc.handleMessage(ctx, recordTx(newRawViewVM(n), height, hash, n, &chain.Rules{}, ws.build()))
 		cc.handleMessage(ctx, &blockResult{BlockNum: height, Header: &types.Header{ParentHash: parent}, BlockHash: hash, StateRoot: root, lastTxNum: n})
@@ -149,7 +165,12 @@ func testStorageCapture(t *testing.T) {
 		parent = hash
 		t.Logf("block=%d words=%d storage=%s", n, len(record.words), tree.Hash())
 	}
+	require.NoError(t, writer.Close())
+	archive.Close()
+	archive = nil
+	checkQueuedStorage(t, headers[:4], captures[:4], queuePath)
 	checkCapturedArchive(t, headers, captures)
+	checkCaptureWriter(t, headers, captures)
 }
 
 func checkCapturedArchive(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture) {
@@ -204,7 +225,7 @@ func checkCapturedArchive(t *testing.T, headers []vbkarchive.Header, captures []
 	last, err := vbkarchive.Advance(ctx, db, client, 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(headers[len(headers)-1].Number), last)
-	checkQueuedStorage(t, headers[:4], captures[:4])
+
 	keys := captureKeys()
 	for i, h := range headers {
 		p, err := vbkarchive.Prove(ctx, db, uint64(h.Number), keys)
@@ -255,21 +276,26 @@ func captureClient(t *testing.T, headers []vbkarchive.Header) *rpc.Client {
 	return client
 }
 
-func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture) {
+func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*accountCapture, queuePath string) {
 	ctx := t.Context()
 	client := captureClient(t, headers)
 	for _, tamper := range []bool{false, true} {
-		path := t.TempDir()
+		path := queuePath
+		if tamper {
+			path = t.TempDir()
+		}
 		func() {
 			db, err := vbkarchive.Open(ctx, path)
 			require.NoError(t, err)
 			defer db.Close()
-			for i, c := range captures {
-				words := c.words
-				if i == 1 && tamper {
-					words = map[common.Hash]common.Hash{{1}: {2}}
+			if tamper {
+				for i, c := range captures {
+					words := c.words
+					if i == 1 {
+						words = map[common.Hash]common.Hash{{1}: {2}}
+					}
+					require.NoError(t, vbkarchive.Enqueue(ctx, db, headers[i], c.proof, words))
 				}
-				require.NoError(t, vbkarchive.Enqueue(ctx, db, headers[i], c.proof, words))
 			}
 			last, err := vbkarchive.Advance(ctx, db, client, 4)
 			if tamper {
@@ -305,6 +331,13 @@ func checkQueuedStorage(t *testing.T, headers []vbkarchive.Header, captures []*a
 				for j, slot := range got.StorageProof {
 					require.Equal(t, uint256.NewInt(storageSequence[i][j]), (*uint256.Int)(slot.Value))
 				}
+			}
+			if tamper {
+				require.ErrorContains(t, vbkarchive.Enqueue(ctx, db, headers[1], captures[1].proof, captures[1].words), "conflicting capture")
+				require.NoError(t, vbkarchive.RepairInventory(ctx, db, headers[1], captures[1].proof, occupiedSlots(1)))
+				last, advanceErr := vbkarchive.Advance(ctx, db, client, 1)
+				require.NoError(t, advanceErr)
+				require.Equal(t, uint64(headers[1].Number), last)
 			}
 		}()
 	}

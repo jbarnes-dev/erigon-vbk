@@ -22,7 +22,7 @@ func run(ctx context.Context) error {
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | bootstrap LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
 	}
 	db, err := vbkarchive.Open(ctx, *path)
 	if err != nil {
@@ -44,7 +44,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	switch flag.Arg(0) {
-	case "advance", "bootstrap":
+	case "advance", "bootstrap", "recover":
 		if flag.NArg() != 2 {
 			return errors.New("expected maximum number of heights")
 		}
@@ -53,8 +53,12 @@ func run(ctx context.Context) error {
 			return dialErr
 		}
 		defer client.Close()
-		if flag.Arg(0) == "bootstrap" {
-			status, scanErr := vbkarchive.Bootstrap(ctx, db, client, n)
+		if flag.Arg(0) != "advance" {
+			scan := vbkarchive.Bootstrap
+			if flag.Arg(0) == "recover" {
+				scan = vbkarchive.Recover
+			}
+			status, scanErr := scan(ctx, db, client, n)
 			if scanErr != nil {
 				return scanErr
 			}
@@ -85,7 +89,7 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, bootstrap, advance, backfill or proof")
+		return errors.New("expected stats, bootstrap, recover, advance, backfill or proof")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"sync"
@@ -531,20 +532,29 @@ func (vm *VersionMap) load(addr accounts.Address) *AddressEntry {
 
 // StorageKeys returns every storage slot key recorded for addr.
 func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
+	keys, _ := vm.StorageKeysLimit(addr, math.MaxInt)
+	return keys
+}
+
+// StorageKeysLimit rejects oversized key sets before copying any keys.
+func (vm *VersionMap) StorageKeysLimit(addr accounts.Address, limit int) ([]accounts.StorageKey, bool) {
 	e := vm.load(addr)
 	if e == nil {
-		return nil
+		return nil, true
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	if len(e.Storage) > limit {
+		return nil, false
+	}
 	if len(e.Storage) == 0 {
-		return nil
+		return nil, true
 	}
 	keys := make([]accounts.StorageKey, 0, len(e.Storage))
 	for k := range e.Storage {
 		keys = append(keys, k)
 	}
-	return keys
+	return keys, true
 }
 
 // WriteChanges pre-populates the version map from a BAL (EIP-7928), routing each

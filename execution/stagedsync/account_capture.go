@@ -8,10 +8,12 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/vbkarchive"
 )
 
 type accountObserver struct {
 	address common.Address
+	ready   func(uint64) bool
 	receive func(*accountCapture, error)
 }
 
@@ -42,23 +44,30 @@ func (cc *commitmentCalculator) captureAccount(ctx context.Context, t commitTarg
 	if err != nil {
 		return nil, err
 	}
+	words, err := captureStorageWords(vm, t.lastTxNum, target)
+	if err != nil {
+		return nil, err
+	}
 	return &accountCapture{
 		number: t.blockNum,
 		hash:   t.blockHash,
 		parent: t.parentHash,
 		root:   t.stateRoot,
 		proof:  proof,
-		words:  captureStorageWords(vm, t.lastTxNum, target),
+		words:  words,
 	}, nil
 }
 
 // Read only this block's cells. Falling through to the base would include
 // untouched slots. Keep zero words so the archive can detect deletions.
-func captureStorageWords(vm *state.VersionMap, lastTxNum uint64, target common.Address) map[common.Hash]common.Hash {
+func captureStorageWords(vm *state.VersionMap, lastTxNum uint64, target common.Address) (map[common.Hash]common.Hash, error) {
 	addr := accounts.InternAddress(target)
-	keys := vm.StorageKeys(addr)
+	keys, ok := vm.StorageKeysLimit(addr, vbkarchive.MaxCaptureWords)
+	if !ok {
+		return nil, vbkarchive.ErrCaptureTooLarge
+	}
 	if len(keys) == 0 {
-		return nil
+		return nil, nil
 	}
 	view := vm.View(lastTxNum, nil)
 	words := make(map[common.Hash]common.Hash, len(keys))
@@ -68,5 +77,5 @@ func captureStorageWords(vm *state.VersionMap, lastTxNum uint64, target common.A
 			words[crypto.Keccak256Hash(slot[:])] = value.Bytes32()
 		}
 	}
-	return words
+	return words, nil
 }

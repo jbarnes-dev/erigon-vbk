@@ -987,7 +987,7 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	if !m.midBlock {
 		cc.lastComputedBlock = t.blockNum
 		cc.hasComputed = true
-		if cc.observer != nil && m.checkRoot && !mismatch {
+		if cc.observer != nil && m.checkRoot && !mismatch && (cc.observer.ready == nil || cc.observer.ready(t.blockNum)) {
 			cc.observer.receive(cc.captureAccount(ctx, t, cc.observer.address))
 		}
 		if m.checkRoot && !mismatch && commitmentdb.ParentReadsWanted() {

@@ -24,12 +24,13 @@ func TestCaptureAccountProofCalculator(t *testing.T) {
 	}{{"legacy", false}, {"v3", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
-			testCalculatorCapture(t)
+			testCalculatorCapture(t, tc.v3, false)
+			t.Run("capture-error", func(t *testing.T) { testCalculatorCapture(t, tc.v3, true) })
 		})
 	}
 }
 
-func testCalculatorCapture(t *testing.T) {
+func testCalculatorCapture(t *testing.T, v3, failFirst bool) {
 	ctx := t.Context()
 	_, refTx, ref := setupStepTest(t)
 	db, tx, sd := setupStepTest(t)
@@ -87,6 +88,13 @@ func testCalculatorCapture(t *testing.T) {
 			require.NotNil(t, cc.asOfReader.cur)
 			observed = c.proof
 		}}
+		var captureErr error
+		if failFirst && n == 1 {
+			cc.observer = &accountObserver{address: common.Address{0xff}, receive: func(c *accountCapture, err error) {
+				require.Nil(t, c)
+				captureErr = err
+			}}
+		}
 		cc.handleMessage(ctx, recordTx(newRawViewVM(n), n, hash, n, &chain.Rules{}, ws.build()))
 		cc.handleMessage(ctx, &blockResult{BlockNum: n, BlockHash: hash, StateRoot: root, lastTxNum: n})
 		require.NoError(t, cc.computeErr)
@@ -96,6 +104,11 @@ func testCalculatorCapture(t *testing.T) {
 			require.NoError(t, res.err)
 			t.Fatalf("unexpected publication for block %d", res.blockNum)
 		}
+		if failFirst && n == 1 {
+			require.ErrorContains(t, captureErr, "absent")
+			first, firstRoot = want, root
+			continue
+		}
 		require.Equal(t, want, observed)
 		t.Logf("block=%d pending=%t observed=%d nodes", n, sdc.HasPendingUpdate(), len(observed.AccountProof))
 		if n == 1 {
@@ -103,6 +116,10 @@ func testCalculatorCapture(t *testing.T) {
 		} else {
 			pending := sdc.PeekPendingUpdate()
 			require.NotNil(t, pending)
+			require.Equal(t, v3, pending.Deltas != nil)
+			if !v3 {
+				require.NotEmpty(t, pending.Deferred)
+			}
 			_, wrong := sdc.CapturePendingAccountProof(ctx, tx, n, common.Hash{0xff}, root, target)
 			require.ErrorContains(t, wrong, "pending block mismatch")
 			require.Equal(t, hash, pending.BlockHash)
@@ -134,8 +151,10 @@ func TestCaptureAccountProofCalculatorSkipsUnverified(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		partial bool
-	}{{"wrong-root", false}, {"partial", true}} {
+		v3      bool
+	}{{"legacy/wrong-root", false, false}, {"legacy/partial", true, false}, {"v3/wrong-root", false, true}, {"v3/partial", true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
 			ctx := t.Context()
 			db, tx, sd := setupStepTest(t)
 			cc, out := newAheadCalculator(t, sd, db, 5)

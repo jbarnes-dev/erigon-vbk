@@ -16,11 +16,18 @@ import (
 )
 
 const (
-	pending  = "Pending"
-	progress = "Progress"
+	MaxCaptureWords = 4096
+	maxPending      = 1024
+	maxCaptureBytes = 1 << 20
+	pending         = "Pending"
+	progress        = "Progress"
 )
 
-var ErrCaptureGap = errors.New("missing canonical capture")
+var (
+	ErrPendingFull     = errors.New("pending queue full")
+	ErrCaptureTooLarge = errors.New("capture too large")
+	ErrCaptureGap      = errors.New("missing canonical capture")
+)
 
 type candidate struct {
 	Header Header
@@ -38,12 +45,18 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 	if proof == nil || h.ParentHash == (common.Hash{}) {
 		return errors.New("missing proof or parent")
 	}
+	if len(words) > MaxCaptureWords {
+		return ErrCaptureTooLarge
+	}
 	if err := checkAccount(h, proof); err != nil {
 		return err
 	}
 	data, err := json.Marshal(candidate{Header: h, Proof: *proof, Words: words})
 	if err != nil {
 		return err
+	}
+	if len(data) > maxCaptureBytes {
+		return ErrCaptureTooLarge
 	}
 	return db.Update(ctx, func(tx kv.RwTx) error {
 		stored, loadErr := load(tx, uint64(h.Number))
@@ -61,8 +74,25 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 		if readErr != nil {
 			return readErr
 		}
-		if old != nil && !bytes.Equal(old, data) {
-			return errors.New("conflicting capture for same hash")
+		if old != nil {
+			if !bytes.Equal(old, data) {
+				return errors.New("conflicting capture for same hash")
+			}
+			return nil
+		}
+		scanning, scanErr := tx.Has(progress, bootstrapKey)
+		if scanErr != nil {
+			return scanErr
+		}
+		if scanning {
+			return errors.New("bootstrap in progress")
+		}
+		count, countErr := tx.Count(pending)
+		if countErr != nil {
+			return countErr
+		}
+		if count >= maxPending {
+			return ErrPendingFull
 		}
 		return tx.Put(pending, key, data)
 	})

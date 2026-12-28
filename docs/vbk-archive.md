@@ -183,9 +183,9 @@ The integration test uses synthetic headers at the first two supported heights. 
 
 ## Stage 2D.3 experimental finality queue
 
-Use a disposable archive only. Opening it adds Pending and Progress tables. Enqueue stores provisional captures by height and block hash. Both backfill and advance require the mainnet finalized header to match the header at its number. Backfill trusts the endpoint for historical canonicality. The one-shot CLI command `advance LIMIT` uses a trusted mainnet RPC for finalized and canonical headers. It checks parent links across the entire outstanding span before advancing up to LIMIT heights. A missing canonical capture stops progress. Each saved height can be replayed after interruption before checkpoint and candidate cleanup. The observer has no live queue writer yet.
+Use a disposable archive only. Opening it adds Pending and Progress tables. Enqueue stores provisional captures by height and block hash. Both backfill and advance require the mainnet finalized header to match the header at its number. Backfill trusts the endpoint for historical canonicality. The one-shot CLI command `advance LIMIT` uses a trusted mainnet RPC for finalized and canonical headers. It checks parent links across the entire outstanding span before advancing up to LIMIT heights. A missing canonical capture stops progress. Each saved height can be replayed after interruption before checkpoint and candidate cleanup. Only integration tests connect the observer to the archive writer.
 
-The span is capped at 4096 blocks. Historical backfill alone does not initialize Progress, so a fresh archive cannot advance to the current mainnet tip. There is no queue size limit or background worker. Stats still covers the original three tables.
+The span is capped at 4096 blocks. Historical backfill alone does not initialize Progress, so a fresh archive cannot advance to the current mainnet tip. See Stage 2E.1 for queue bounds and offline recovery. Stats still covers the original three tables.
 
 Prove requires a writable archive. If a storage node is missing or corrupt, Prove checks it again in the write transaction before quarantining the shared storage version. A database read error alone does not trigger quarantine. Incremental replay rejects a quarantined parent. Recovery verifies the saved account proof and checks the storage marker and root node before committing the checkpoint and clearing candidates. These checks cover the paths read. They do not audit every branch.
 
@@ -212,4 +212,36 @@ The two successful calls should report `verified` heights 18272988 and 18272990.
 - A successful partial batch stores `verified` and the pinned header together. Resume with the same command. The source must still report the same numbered anchor even if finality has advanced. Failed batches leave the previous cursor intact. Fill missing heights with backfill and retry. Investigate header conflicts before proceeding.
 - Only when the last verified hash matches the pinned successor's parent does the transaction publish `finalized` and clear the scan. This is an archive checkpoint, independent of Erigon RPC coverage. If the tip has moved more than 4096 blocks ahead, backfill and bootstrap another span. Otherwise use `advance LIMIT` with canonical captures or saved heights. Successful advancement invalidates any partial scan.
 
-Keep producers stopped until bootstrap completes. Even a future queued candidate blocks this offline workflow. There is no automatic queue drain or reset. Do not delete records to bypass a conflict. A full deployment-to-tip scan requires millions of historical reads and has not been benchmarked.
+Keep producers stopped until bootstrap completes. Even a future queued candidate blocks ordinary bootstrap. Use the explicit recovery procedure below for a nonempty queue. Do not delete records to bypass a conflict. A full deployment-to-tip scan requires millions of historical reads and has not been benchmarked.
+
+## Stage 2E.1 bounded capture and offline recovery
+
+The calculator integration is experimental. No production observer, automatic finality poller, pruning change or archive RPC is enabled. Tests install a single producer on verified per-block folds. Batched folds, compute-ahead and block access list execution do not provide complete coverage.
+
+The calculator checks capacity before building a proof. It still reads the proof and storage words synchronously while its state view is pinned. It hands off owned data to one writer without waiting for MDBX. The pilot uses these limits.
+
+| Resource | Limit |
+| --- | ---: |
+| Buffered captures, excluding the current write | 16 |
+| Recorded delegator storage keys per block | 4096 |
+| Encoded candidate in Pending | 1 MiB |
+| Durable Pending entries, including competing hashes | 1024 |
+
+The byte limit applies after JSON encoding. These bounds do not cap MDBX file size or total process memory. A duplicate at capacity can be replayed if its bytes match. A conflicting payload for the same hash is rejected. Existing larger queues remain readable.
+
+Stop the producer before closing the writer. Intake stops on overflow or capture error and the worker drains accepted records. A failed write or cancellation can leave buffered heights unsaved. Check the writer error and wait for Close before closing MDBX. A successful handoff alone does not establish durability. Use the last committed checkpoint for recovery after any interruption.
+
+### Recovery on a disposable archive
+
+1. Keep intake stopped and use one writer. Check the trusted mainnet endpoint and preserve the source history. For a gap within 4096 blocks, run `advance LIMIT`. The command reports the last committed checkpoint even if the next block fails.
+2. For a missing canonical capture, failed storage update or deletion, wait for a finalized successor. Run `backfill FIRST LAST` without `-incremental` over the missing heights, then retry advance. This works at capacity because backfill writes the archive directly. Stop on a header conflict.
+3. If the gap exceeds 4096 blocks and Pending is nonempty, backfill the continuous interval from the next checkpoint height (or deployment) through the finalized predecessor. Run `recover LIMIT` repeatedly with LIMIT between 1 and 4096. It uses the same pinned successor and proof checks as bootstrap. It does not trust pending payloads. A partial scan leaves every candidate in place. The final transaction removes only candidates at or below the verified checkpoint, including losing forks. It preserves later candidates. A failed transaction rolls back cleanup and checkpoint publication together.
+4. Compare `verified`, `target` and `finalized` in the JSON result. Continue until finalized reaches target. Retry advance for newer heights, or repeat backfill and recovery if the tip has moved too far. An unfinished scan rejects new pending entries. A queue full of future blocks may still need additional finality before capacity returns.
+
+Example for a prepared archive with pending candidates and complete historical backfill, using the variables above
+
+```bash
+"$bin" -db "$dir" -rpc "$rpc" recover 256
+```
+
+Check the result after each invocation. Recovery can retire older candidates permanently. Use the scratch database only.
