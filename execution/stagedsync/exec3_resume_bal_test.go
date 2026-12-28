@@ -106,12 +106,16 @@ type resumeBALFixture struct {
 
 func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 	t.Helper()
+	return newResumeBALFixtureAt(t, common.HexToAddress("0x0000000000000000000000000000000000000b22"))
+}
+
+func newResumeBALFixtureAt(t *testing.T, observer common.Address) *resumeBALFixture {
+	t.Helper()
 	config := chain.TestChainOsakaConfig.Copy()
 	config.AmsterdamTime = common.NewUint64(10)
 
 	sender := senderIsCoinbaseKey.rawAddress
 	target := common.HexToAddress("0x0000000000000000000000000000000000000a11")
-	observer := common.HexToAddress("0x0000000000000000000000000000000000000b22")
 	observerCode := append([]byte{byte(vm.PUSH20)}, target[:]...)
 	observerCode = append(observerCode, byte(vm.BALANCE), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP))
 	// Stands in for the EIP-4788 contract: the block-start system call stores 1 in slot 0.
@@ -432,6 +436,26 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 	return fx.execBlocks(t, []*types.Block{block}, point, stages.ModeForkValidation, nil)
 }
 
+func (fx *resumeBALFixture) executionConfig(t *testing.T, db kv.TemporalRwDB, dirs datadir.Dirs, block *types.Block) ExecuteBlockCfg {
+	t.Helper()
+	blockRLP, err := rlp.EncodeToBytes(block)
+	require.NoError(t, err)
+	parentRLP, err := rlp.EncodeToBytes(fx.genesis.Header())
+	require.NoError(t, err)
+	senders := make([][20]byte, len(fx.senders))
+	for i, sender := range fx.senders {
+		senders[i] = sender
+	}
+	blockReader, err := blockreplay.NewMemBlockReader(&blockreplay.Fixture{
+		BlockRLP: blockRLP, ParentHeaderRLP: parentRLP, Senders: senders,
+	})
+	require.NoError(t, err)
+
+	syncCfg := ethconfig.Defaults.Sync
+	syncCfg.ExecWorkerCount = 2
+	return StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
+}
+
 func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, point resumePoint, mode stages.Mode, capture *accountObserver) (*RejectedBlockError, error) {
 	t.Helper()
 	block := blocks[0]
@@ -462,23 +486,7 @@ func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, poin
 		}))
 	}
 
-	blockRLP, err := rlp.EncodeToBytes(block)
-	require.NoError(t, err)
-	parentRLP, err := rlp.EncodeToBytes(fx.genesis.Header())
-	require.NoError(t, err)
-	senders := make([][20]byte, len(fx.senders))
-	for i, sender := range fx.senders {
-		senders[i] = sender
-	}
-	blockReader, err := blockreplay.NewMemBlockReader(&blockreplay.Fixture{
-		BlockRLP: blockRLP, ParentHeaderRLP: parentRLP, Senders: senders,
-	})
-	require.NoError(t, err)
-
-	syncCfg := ethconfig.Defaults.Sync
-	syncCfg.ExecWorkerCount = 2
-	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
-
+	cfg := fx.executionConfig(t, db, dirs, block)
 	rwTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
 	t.Cleanup(rwTx.Rollback)

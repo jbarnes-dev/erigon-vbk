@@ -380,3 +380,19 @@ Both variables unset skips the test. The test copies the pilot data file to a te
 Keeper receives recorded responses for connectivity, block and contract queries. The test passes Web3 proof requests through child process pipes into Erigon's HTTP handler using Go's HTTP test recorder. It checks request order, address, selector, full-width slots, response IDs and complete proofs, including values. With the archive detached for just the second request, Keeper must return the native pruning failure without a partial export. With the archive attached for both, fresh Keeper output must match both recorded exports, including 5934 and 5722 serialized proof bytes. A fixed digest also checks the baseline output.
 
 This covers one historical request through the private handler. It does not demonstrate a contiguous backfill, network transport, live contract reads, remote KV consistency or acceptance by verusd. Keep production routing and retention unchanged.
+
+## Stage 2E.9 caller rollback after proof delivery
+
+Successful parallel validation can deliver a proof while the execution transaction is still open. The archive writer commits to a separate database. Rolling back execution can therefore leave a durable candidate. Treat it as provisional. A trusted finalized header must select the matching candidate before checkpoint-aware lookup can return it.
+
+```bash
+go test -race -count=3 -run '^TestCaptureCallerRollback$' ./execution/stagedsync
+```
+
+The test runs ExecV3 on both commitment trie variants using a synthetic Amsterdam parent and two competing blocks at 18272987. A small contract at the delegator address stores a balance in slot zero. The test caller stages the canonical hash and execution progress alongside the flushed state.
+
+1. The first block stores 8. The asynchronous archive writer drains before the caller rolls back. A fresh execution reader sees the parent progress, no canonical hash for the child and no slot value.
+2. The reopened archive still holds the first candidate. Simulated finality selects the sibling, so advancement reports a gap and preserves the candidate.
+3. The sibling executes on the same database and commits 9. Both candidates remain unpublished until advancement. Repeating advancement leaves one checkpoint and an empty queue. The verified account and storage proofs identify the sibling and slot value 9. Lookup rejects the rolled-back header.
+
+This tests one caller transaction per branch with a simulated finality source. Live forkchoice changes, intermediate execution commits and recovery across longer reorgs require separate testing. Production capture remains disabled.
