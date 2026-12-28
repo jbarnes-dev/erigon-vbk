@@ -1367,6 +1367,8 @@ func (api *BaseAPI) commitmentHistoryEnabled(tx kv.Tx) (bool, error) {
 
 // APIImpl is implementation of the EthAPI interface based on remote Db access
 type APIImpl struct {
+	// Only integration tests attach a read-only proof archive.
+	proofArchive kv.RoDB
 	*BaseAPI
 	ethBackend                  rpchelper.ApiBackend
 	txPool                      txpoolproto.TxpoolClient

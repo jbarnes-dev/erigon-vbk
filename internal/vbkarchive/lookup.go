@@ -12,6 +12,11 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
+// Supports reports whether a request is in the archive's address and height range.
+func Supports(address common.Address, height uint64) bool {
+	return address == delegator && height >= launchHeight
+}
+
 // Lookup expects a canonical mainnet header resolved by the caller. A nil
 // proof without an error means use the normal proof provider. A published
 // record that fails verification is an error, never a cache miss.
@@ -19,7 +24,7 @@ func Lookup(ctx context.Context, db kv.RoDB, address common.Address, h Header, k
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if address != delegator || h.Number < launchHeight {
+	if !Supports(address, uint64(h.Number)) {
 		return nil, nil
 	}
 	if h.Hash == (common.Hash{}) || h.ParentHash == (common.Hash{}) || h.StateRoot == (common.Hash{}) {

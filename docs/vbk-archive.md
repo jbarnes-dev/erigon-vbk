@@ -341,3 +341,17 @@ Supply a decimal height at or after deployment (18272987) and zero to 64 full 32
 - Missing published rows, header conflicts, quarantined versions and failed reads or verification return errors without a partial proof or silent fallback. Lookup never writes a quarantine marker. Investigate the archive separately. The existing `proof` command can inspect unpublished data and can quarantine broken storage paths.
 
 The CLI supports only the delegator and full-width slot keys. Future RPC integration must preserve Erigon request validation, canonical block selection, short-key formatting and pruning errors. Retain general commitment history.
+
+## Stage 2E.7 private eth_getProof integration
+
+Only package tests attach a read-only archive to Erigon's API implementation. There is no flag, startup wiring or change to production retention. Keep full commitment history.
+
+```bash
+go test -race -count=2 -run '^TestGetProofArchive$' ./rpc/jsonrpc
+```
+
+The handler validates parameters, resolves an executed canonical block and enforces the existing state history floor before considering the archive. The private path checks mainnet chain ID and genesis, the delegator address and deployment height. It requires a canonical finalized marker covering the request, rechecks the requested canonical hash and hashes the header again before calling Lookup. An eligible verified proof can answer a historical request even with commitment history disabled. It preserves duplicate slots, input order, minimal short keys and padded 32-byte keys.
+
+Latest blocks, other accounts, unsupported networks, absent or stale finality, heights above finality and unpublished heights use Erigon's native path on the original transaction. Native pruning errors retain code 4444. Inconsistent requested headers and published archive conflicts fail without returning a partial result. There is no nested RPC call.
+
+The local MDBX fixture combines mainnet genesis and the recorded launch state root with synthetic headers. It checks in-process JSON-RPC encoding, native latest proof parity and an open read transaction across a canonical change. This does not establish remote KV consistency. Before remote use, pin initial block resolution and finalized forkchoice reads to the same view across cursor renewal. Live Keeper routing and production activation remain untested.

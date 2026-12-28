@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/internal/vbkarchive"
 	"github.com/erigontech/erigon/rpc"
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
@@ -480,7 +481,7 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 	}
 	defer roTx.Rollback()
 
-	blockNumber, _, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, roTx, api._blockReader)
+	blockNumber, blockHash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, roTx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +495,12 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 	for i, s := range storageKeys {
 		storageKeysConverted[i].Hash.SetBytes(s)
 		storageKeysConverted[i].KeyLength = len(s)
+	}
+	if api.proofArchive != nil && !isLatest && vbkarchive.Supports(address, blockNumber) {
+		proof, lookupErr := api.archivedProof(ctx, roTx, address, storageKeysConverted, blockNumber, blockHash)
+		if lookupErr != nil || proof != nil {
+			return proof, lookupErr
+		}
 	}
 	proof, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
 	if err != nil {
