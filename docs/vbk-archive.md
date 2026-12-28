@@ -464,3 +464,17 @@ The normal-budget run checks captures 1–6. With a one-byte budget, block 1 wai
 A second case puts a wrong state root at block 3 and relinks its descendants. That queued request must leave the first cycle successful. The resumed cycle must reject block 3 without releasing captures. After rollback, retrying with the original headers must deliver the complete suffix.
 
 These tests use both trie variants and a recording observer. They cover a synthetic byte stop and same-database resume. They do not exercise a process restart, continuous ingestion or a live consensus client. Production capture remains disabled.
+
+## Stage 2E.14 Execution stage restart
+
+```bash
+go test -race -count=3 -run '^TestCaptureStageRestart$' ./execution/stagedsync
+```
+
+The test calls `SpawnExecuteBlocksStage` on six synthetic canonical blocks with Senders progress at 6. It closes and reopens a temporary on-disk MDBX database, snapshot readers and execution state between calls. Both trie variants use the normal database block source.
+
+The initial sync cycle requests a two-block limit. With two tasks per block including genesis, the first writable eight-task step ends at block 3, transaction 7. The stage reports exhaustion there and the caller commits execution state through `SharedDomains.Commit`. The recording observer receives proofs 1–3.
+
+On reopen, a wrong root at block 6 must reject the entire suffix without callbacks or progress advancement. After rollback and selection of the correct canonical header, the stage resumes at 4 and delivers proofs 4–6. A final reopen checks block 6, transaction 13 and no duplicate callbacks.
+
+This covers orderly database reopen within one process. It does not simulate a process kill, power loss or an independent archive writer. Observer callbacks remain provisional until canonical finality checks succeed.
