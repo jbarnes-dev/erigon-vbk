@@ -227,7 +227,7 @@ The calculator checks capacity before building a proof. It still reads the proof
 | Encoded candidate in Pending | 1 MiB |
 | Durable Pending entries, including competing hashes | 1024 |
 
-The byte limit applies after JSON encoding. These bounds do not cap MDBX file size or total process memory. A duplicate at capacity can be replayed if its bytes match. A conflicting payload for the same hash is rejected. Existing larger queues remain readable.
+The byte limit applies after JSON encoding. These bounds do not cap MDBX file size or total process memory. Byte-identical retries work even at capacity. Stage 2E.4 also accepts verified differences in redundant storage writes. Conflicting payloads for the same hash are rejected. Existing larger queues remain readable.
 
 Stop the producer before closing the writer. Intake stops on overflow or capture error and the worker drains accepted records. A failed write or cancellation can leave buffered heights unsaved. Check the writer error and wait for Close before closing MDBX. A successful handoff alone does not establish durability. Use the last committed checkpoint for recovery after any interruption.
 
@@ -292,3 +292,18 @@ go test -race -count=1 -run '^Test(Capture|ComputeAhead)' ./execution/stagedsync
 ```
 
 An offline Web3 replay with VerusBridgeKeeper b2a8541 compared a recorded etherone request for imported end 18474600 through block 18475023 with a disposable native archive. Both export sets had one transfer. The complete serialized responses matched across archive reopen, including partial transaction proofs of 5934 and 5722 bytes. Altering one storage proof node changed the first serialized proof. This single historical comparison leaves live RPC routing and verusd acceptance untested.
+
+## Stage 2E.4 batch gaps and capture retries
+
+A complete batch can skip a height even when its final commitment is correct. The last capture includes only that block's storage words. Advance stops at the first missing canonical height and retains later candidates across restart. Health reports the same gap when it preflights that height with a sufficient lag allowance.
+
+Raw execution can repeat a same-value storage write that a block access list omits. When a pending block is retried, the header and proof must still match exactly. A missing and an empty storage map are equivalent. For other differences, shared keys must agree and every key present on only one side must match the archived post-state storage trie. A zero word requires absence. The writer checks these paths only for differing retries and keeps the original pending record. It never combines maps or replaces the stored proof.
+
+An unarchived storage root cannot establish equivalence. A pending parent alone is insufficient. Stop and drain the writer on conflict. Supply the missing height by verified replay or backfill, then advance through that height before retrying the successor. If the successor introduces a new root, use the existing candidate if it verifies during advancement, or perform verified backfill. Investigate damaged nodes or quarantined roots before retrying.
+
+```bash
+go test -count=1 -run '^TestPendingStorageRetry$' ./internal/vbkarchive
+go test -count=1 -run '^TestCaptureBatchRecovery$' ./execution/stagedsync
+```
+
+The three-block test drives the calculator, asynchronous writer and reopened MDBX archive on both trie variants. It checks the missing middle height, the retained successor, and all three recovered proofs against independent reference commitments. Only the test replay enables per-block computation. Production batching and observer settings are unchanged.

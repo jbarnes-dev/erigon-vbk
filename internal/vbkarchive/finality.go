@@ -11,6 +11,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/execution/commitment/witness"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 )
@@ -51,7 +53,8 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 	if err := checkAccount(h, proof); err != nil {
 		return err
 	}
-	data, err := json.Marshal(candidate{Header: h, Proof: *proof, Words: words})
+	next := candidate{Header: h, Proof: *proof, Words: words}
+	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
@@ -75,10 +78,10 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 			return readErr
 		}
 		if old != nil {
-			if !bytes.Equal(old, data) {
-				return errors.New("conflicting capture for same hash")
+			if bytes.Equal(old, data) {
+				return nil
 			}
-			return nil
+			return checkRetry(tx, old, next)
 		}
 		scanning, scanErr := tx.Has(progress, bootstrapKey)
 		if scanErr != nil {
@@ -96,6 +99,69 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 		}
 		return tx.Put(pending, key, data)
 	})
+}
+
+// Raw execution can report a redundant write omitted by a BAL. Keep the
+// original candidate and require independent evidence for every extra word.
+func checkRetry(tx kv.Tx, old []byte, next candidate) error {
+	conflict := errors.New("conflicting capture for same hash")
+	var prior candidate
+	if len(old) > maxCaptureBytes {
+		return conflict
+	}
+	if err := json.Unmarshal(old, &prior); err != nil {
+		return err
+	}
+	words := next.Words
+	next.Words = prior.Words
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(encoded, old) || len(prior.Words) > MaxCaptureWords {
+		return conflict
+	}
+	if len(words) == 0 && len(prior.Words) == 0 {
+		return nil
+	}
+
+	root := next.Proof.StorageHash
+	known, err := knownVersion(tx, root)
+	if err != nil {
+		return err
+	}
+	if !known {
+		return conflict
+	}
+	read := nodeReader(tx)
+	check := func(a, b map[common.Hash]common.Hash) error {
+		for key, value := range a {
+			if other, found := b[key]; found {
+				if other != value {
+					return conflict
+				}
+				continue
+			}
+			_, raw, err := witness.ProofFromReader(read, root[:], key[:])
+			if err != nil {
+				return err
+			}
+			var word []byte
+			if raw != nil {
+				if err := rlp.DecodeBytes(raw, &word); err != nil {
+					return err
+				}
+			}
+			if !bytes.Equal(word, bytes.TrimLeft(value[:], "\x00")) {
+				return conflict
+			}
+		}
+		return nil
+	}
+	if err := check(words, prior.Words); err != nil {
+		return err
+	}
+	return check(prior.Words, words)
 }
 
 func checkpoint(tx kv.Tx) (Header, error) {

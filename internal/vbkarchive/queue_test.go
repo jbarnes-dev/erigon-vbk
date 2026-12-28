@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -104,4 +105,67 @@ func TestRecoverLegacyPending(t *testing.T) {
 		require.Zero(t, count)
 		return countErr
 	}))
+}
+
+func TestPendingStorageRetry(t *testing.T) {
+	ctx := t.Context()
+	f := readBootstrapFixture(t)
+	f.Proof.StorageProof = nil
+	a := f.Header
+	b := Header{Number: a.Number + 1, Hash: common.Hash{2}, ParentHash: a.Hash, StateRoot: a.StateRoot}
+	slot := common.Hash{31: 5}
+	key := crypto.Keccak256Hash(slot[:])
+	word := f.Slots[key]
+	require.NotZero(t, word)
+	extra := map[common.Hash]common.Hash{key: word}
+	for _, tc := range []struct {
+		name         string
+		first, retry map[common.Hash]common.Hash
+	}{
+		{"omit", extra, nil},
+		{"repeat", nil, extra},
+		{"empty", nil, map[common.Hash]common.Hash{}},
+		{"absent", nil, map[common.Hash]common.Hash{{}: {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Open(ctx, t.TempDir())
+			require.NoError(t, err)
+			defer db.Close()
+			require.NoError(t, Enqueue(ctx, db, b, &f.Proof, tc.first))
+			if len(tc.first)+len(tc.retry) == 0 {
+				require.NoError(t, Enqueue(ctx, db, b, &f.Proof, tc.retry))
+			} else {
+				require.ErrorContains(t, Enqueue(ctx, db, b, &f.Proof, tc.retry), "conflicting capture")
+			}
+			require.NoError(t, RepairInventory(ctx, db, a, &f.Proof, f.Slots))
+			require.NoError(t, Enqueue(ctx, db, b, &f.Proof, tc.retry))
+			bad := word
+			bad[0] ^= 1
+			require.ErrorContains(t, Enqueue(ctx, db, b, &f.Proof, map[common.Hash]common.Hash{key: bad}), "conflicting capture")
+			require.ErrorContains(t, Enqueue(ctx, db, b, &f.Proof, map[common.Hash]common.Hash{key: {}}), "conflicting capture")
+			changed := b
+			changed.ParentHash[0] ^= 1
+			require.ErrorContains(t, Enqueue(ctx, db, changed, &f.Proof, tc.retry), "conflicting capture")
+			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+				original, readErr := readCandidate(tx, b)
+				require.Equal(t, tc.first, original.Words)
+				return readErr
+			}))
+			last, err := Advance(ctx, db, finalityServer(t, b, a, b), 2)
+			require.NoError(t, err)
+			require.Equal(t, uint64(b.Number), last)
+		})
+	}
+	t.Run("damaged", func(t *testing.T) {
+		db, err := Open(ctx, t.TempDir())
+		require.NoError(t, err)
+		defer db.Close()
+		require.NoError(t, RepairInventory(ctx, db, a, &f.Proof, f.Slots))
+		require.NoError(t, Enqueue(ctx, db, b, &f.Proof, nil))
+		root := f.Proof.StorageHash
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, root[:]) }))
+		require.ErrorContains(t, Enqueue(ctx, db, b, &f.Proof, extra), "missing or corrupt node")
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Put(versions, root[:], []byte{0}) }))
+		require.ErrorContains(t, Enqueue(ctx, db, b, &f.Proof, extra), "damaged storage version")
+	})
 }
