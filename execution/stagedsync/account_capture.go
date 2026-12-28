@@ -7,6 +7,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/vbkarchive"
@@ -105,10 +106,15 @@ type captureBatch struct {
 	err     error
 }
 
-func (b *captureBatch) observer(address common.Address) *accountObserver {
+func (b *captureBatch) observer(address common.Address, config *chain.Config) *accountObserver {
 	return &accountObserver{
 		address: address,
 		ready: func(height uint64) bool {
+			// The apply loop skips genesis and only checks receipt roots
+			// from Byzantium onward. A batch may cross that boundary.
+			if height == 0 || !config.IsByzantium(height) {
+				return false
+			}
 			if b.err == nil && len(b.records) == captureCapacity {
 				b.err = fmt.Errorf("capture batch full at block %d", height)
 			}

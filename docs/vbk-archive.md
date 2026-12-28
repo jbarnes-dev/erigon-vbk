@@ -315,7 +315,7 @@ Only tests configure the private execution observer. In applying-blocks mode wit
 
 - An invalid block anywhere in the batch discards all its captures, including earlier successful blocks and any speculative successors. Execution errors, cancellation observed before release and finalization failures also suppress delivery. Fork validation and execution without commitments skip capture.
 - A successful resumable batch may release captures through the last applied height. Capture errors, overflow or a record past that boundary yield one sink error and no records. The execution verdict is independent of the sink. This limit can be reached during long sync batches and does not change how Erigon schedules them.
-- The sink checks readiness at delivery. A saturated writer may accept only a prefix. Check Close and recover gaps using the durable checkpoint. Receipt checking depends on normal execution settings. Delivery precedes the caller's database commit and records are still provisional until canonical finality.
+- The sink checks readiness at delivery. A saturated writer may accept only a prefix. Check Close and recover gaps using the durable checkpoint. Stage 2E.10 skips capture when receipt validation is disabled. Delivery precedes the caller's database commit and records are still provisional until canonical finality.
 
 ```bash
 go test -race -count=3 -run '^TestCapture(AfterParallelValidation|RejectedBatch|FailureIsProvisional|BatchLimits)$' ./execution/stagedsync
@@ -396,3 +396,17 @@ The test runs ExecV3 on both commitment trie variants using a synthetic Amsterda
 3. The sibling executes on the same database and commits 9. Both candidates remain unpublished until advancement. Repeating advancement leaves one checkpoint and an empty queue. The verified account and storage proofs identify the sibling and slot value 9. Lookup rejects the rolled-back header.
 
 This tests one caller transaction per branch with a simulated finality source. Live forkchoice changes, intermediate execution commits and recovery across longer reorgs require separate testing. Production capture remains disabled.
+
+## Stage 2E.10 receipt validation and proof capture
+
+ExecV3 attaches the private capture observer only when applying blocks with commitment calculation and receipt validation enabled. The VM settings `NoReceipts` and `StatelessExec` each suppress capture. The rules engine's startup override `ERIGON_EXEC_SKIP_RECEIPT_CHECK=true` (also accepted without the prefix) does the same. The observer skips genesis and heights before Byzantium, where the apply loop does not validate the receipt root. Existing partial-block exclusions still apply.
+
+Skipped blocks produce no proof, readiness callback or capture error. Execution retains its configured validation behavior. A successful execution verdict alone cannot establish archive coverage. Check continuity and backfill missing heights from a trusted source before advancing. Production capture remains disabled.
+
+Run with the startup override unset. The override test starts a child process because the rules engine reads the setting once.
+
+```bash
+go test -race -count=3 -run '^TestCaptureReceipt' ./execution/stagedsync
+```
+
+The parallel execution tests independently change the receipt root, logs bloom and block access list while preserving the state root. Both trie variants must reject an incorrect block access list even when receipt checks are off. The enabled controls verify proof delivery and the missing-account error path. A separate observer test covers genesis and the Byzantium boundary.

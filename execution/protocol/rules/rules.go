@@ -203,6 +203,10 @@ type EngineWriter interface {
 
 var alwaysSkipReceiptCheck = dbg.EnvBool("EXEC_SKIP_RECEIPT_CHECK", false)
 
+// ReceiptChecksDisabled reports the startup override that suppresses both
+// receipt root and bloom verification in DefaultBlockPostValidation.
+func ReceiptChecksDisabled() bool { return alwaysSkipReceiptCheck }
+
 func DefaultBlockPostValidation(header *types.Header,
 	gasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool,
 	receipts types.Receipts, txns types.Transactions, logger log.Logger,

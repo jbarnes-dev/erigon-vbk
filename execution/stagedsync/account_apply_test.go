@@ -181,7 +181,7 @@ func TestCaptureBatchLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var batch captureBatch
-			observer := batch.observer(common.Address{})
+			observer := batch.observer(common.Address{}, chain.TestChainOsakaConfig)
 			for i := 1; i <= tc.count; i++ {
 				n := uint64(i)
 				if observer.ready(n) {

@@ -91,12 +91,13 @@ const (
 // tx1 tops the target up and tx2 stores the balance again, so every resumed
 // prefix writes storage and the suffix changes a slot the prefix wrote.
 type resumeBALFixture struct {
-	config  *chain.Config
-	engine  rules.Engine
-	alloc   types.GenesisAlloc
-	genesis *types.Block
-	block   *types.Block
-	senders []common.Address
+	vmConfig vm.Config
+	config   *chain.Config
+	engine   rules.Engine
+	alloc    types.GenesisAlloc
+	genesis  *types.Block
+	block    *types.Block
+	senders  []common.Address
 	// wipeHistory drops the account, storage and code history after seeding.
 	wipeHistory bool
 	// fromStateFiles moves the seeded state into the files of the first step and
@@ -453,7 +454,8 @@ func (fx *resumeBALFixture) executionConfig(t *testing.T, db kv.TemporalRwDB, di
 
 	syncCfg := ethconfig.Defaults.Sync
 	syncCfg.ExecWorkerCount = 2
-	return StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
+	vmConfig := fx.vmConfig
+	return StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vmConfig, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
 }
 
 func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, point resumePoint, mode stages.Mode, capture *accountObserver) (*RejectedBlockError, error) {

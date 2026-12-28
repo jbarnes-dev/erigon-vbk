@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/receipts"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -126,6 +127,10 @@ type execRange struct {
 	inputTxNum               uint64
 	offsetFromBlockBeginning uint64
 	maxBlockNum              uint64
+}
+
+func (cfg *ExecuteBlockCfg) requestReceiptBloom() bool {
+	return !cfg.vmConfig.StatelessExec && !cfg.vmConfig.NoReceipts
 }
 
 // execV3Outcome carries what the stage wrapper needs after the parallel executor
@@ -252,7 +257,10 @@ func ExecV3(ctx context.Context,
 		},
 		workerCount: cfg.syncCfg.ExecWorkerCount,
 	}
-	if isApplyingBlocks && cfg.capture != nil && !cfg.discardCommitment {
+	// A successful verdict can omit receipt validation. In that case
+	// leave the observer detached, including its error path.
+	if isApplyingBlocks && cfg.capture != nil && !cfg.discardCommitment &&
+		cfg.requestReceiptBloom() && !rules.ReceiptChecksDisabled() {
 		pe.captures = new(captureBatch)
 	}
 	pe.lastCommittedTxNum.Store(inputTxNum)

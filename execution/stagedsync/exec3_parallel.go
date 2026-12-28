@@ -430,7 +430,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		return nil, nil, err
 	}
 	if pe.captures != nil {
-		calculator.observer = pe.captures.observer(pe.cfg.capture.address)
+		calculator.observer = pe.captures.observer(pe.cfg.capture.address, pe.cfg.chainConfig)
 	}
 	calculator.Start(ctx)
 	defer calculator.Stop()
@@ -732,7 +732,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					pe.prevBlocks.RemoveTail()
 					var blockValidatorWaiter *blockValidator
 					if applyResult.BlockNum > 0 && !applyResult.isPartial { // Disable check for genesis. Maybe need somehow improve it in future - to satisfy TestExecutionSpec
-						checkBloom := !pe.cfg.vmConfig.StatelessExec && !pe.cfg.vmConfig.NoReceipts
+						checkBloom := pe.cfg.requestReceiptBloom()
 						checkReceipts := checkBloom && pe.cfg.chainConfig.IsByzantium(applyResult.BlockNum)
 
 						header, txs := applyResult.Header, applyResult.Txs
