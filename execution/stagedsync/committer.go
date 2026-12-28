@@ -166,6 +166,10 @@ type commitmentCalculator struct {
 
 	computeErr error
 
+	// Runs synchronously while the incremental fold still pins its reader.
+	// A verified root is provisional until fork choice and finalization.
+	observer *accountObserver
+
 	// in receives the same applyResult stream as the apply loop, plus
 	// commitComputeRequest messages.
 	in chan applyResult
@@ -983,6 +987,9 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	if !m.midBlock {
 		cc.lastComputedBlock = t.blockNum
 		cc.hasComputed = true
+		if cc.observer != nil && m.checkRoot && !mismatch {
+			cc.observer.receive(cc.captureAccount(ctx, t, cc.observer.address))
+		}
 		if m.checkRoot && !mismatch && commitmentdb.ParentReadsWanted() {
 			cc.noteVerified(t)
 		}

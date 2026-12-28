@@ -1,4 +1,4 @@
-package main
+package vbkarchive
 
 import (
 	"encoding/json"
@@ -87,7 +87,7 @@ func TestNetWrites(t *testing.T) {
 func TestTraceWrites(t *testing.T) {
 	key := common.HexToHash("0x05")
 	value := common.HexToHash("0x01")
-	h := header{Hash: key}
+	h := Header{Hash: key}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage

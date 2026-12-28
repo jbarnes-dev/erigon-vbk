@@ -1,4 +1,4 @@
-package main
+package vbkarchive
 
 import (
 	"encoding/json"
@@ -19,19 +19,19 @@ import (
 func TestLaunchArchive(t *testing.T) {
 	ctx := t.Context()
 	var f struct {
-		Header header
+		Header Header
 		Slots  map[common.Hash]common.Hash
 		Proof  accounts.AccProofResult
 	}
-	raw, err := os.ReadFile("testdata/launch.json")
-	require.NoError(t, err)
+	raw, readErr := os.ReadFile("testdata/launch.json")
+	require.NoError(t, readErr)
 	require.NoError(t, json.Unmarshal(raw, &f))
 	require.Len(t, f.Slots, 64)
 	keys := []common.Hash{common.HexToHash("0x05"), common.HexToHash("0x03e7")}
 	height := uint64(f.Header.Number)
 	path := t.TempDir()
-	db, err := openArchive(ctx, path)
-	require.NoError(t, err)
+	db, openErr := Open(ctx, path)
+	require.NoError(t, openErr)
 	func() {
 		defer db.Close()
 		p := f.Proof
@@ -42,12 +42,13 @@ func TestLaunchArchive(t *testing.T) {
 		bad := f.Header
 		bad.StateRoot[0] ^= 1
 		require.Error(t, save(ctx, db, bad, p, batch))
-		_, err = prove(ctx, db, height, keys)
+		_, err = Prove(ctx, db, height, keys)
 		require.Error(t, err)
 
-		require.NoError(t, save(ctx, db, f.Header, p, batch))
+		require.Error(t, IngestFinalized(ctx, db, f.Header, f.Header, &p, nil))
+		require.NoError(t, IngestFinalized(ctx, db, f.Header, f.Header, &p, f.Slots))
 		require.NoError(t, save(ctx, db, f.Header, p, nil))
-		stats, err := archiveStats(ctx, db)
+		stats, err := Stats(ctx, db)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, stats[heights].Entries)
 		require.EqualValues(t, 1, stats[versions].Entries)
@@ -61,24 +62,24 @@ func TestLaunchArchive(t *testing.T) {
 		bad.Number++
 		require.Error(t, save(ctx, db, bad, p, nil))
 		bad.ParentHash = f.Header.Hash
-		require.NoError(t, save(ctx, db, bad, p, nil))
+		require.NoError(t, IngestFinalized(ctx, db, bad, bad, &p, nil))
 	}()
 
-	db, err = openArchive(ctx, path)
-	require.NoError(t, err)
+	db, openErr = Open(ctx, path)
+	require.NoError(t, openErr)
 	defer db.Close()
 	for _, n := range []uint64{height, height + 1} {
-		got, err := prove(ctx, db, n, keys)
+		got, err := Prove(ctx, db, n, keys)
 		require.NoError(t, err)
 		require.Equal(t, f.Proof, got)
 	}
-	_, err = prove(ctx, db, height-1, keys)
+	_, err := Prove(ctx, db, height-1, keys)
 	require.Error(t, err)
 	hash := crypto.Keccak256Hash(f.Proof.StorageProof[0].Proof[1])
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Put(nodes, hash[:], []byte{1})
 	}))
-	_, err = prove(ctx, db, height, keys)
+	_, err = Prove(ctx, db, height, keys)
 	require.Error(t, err)
 }
 
@@ -99,18 +100,18 @@ func TestInventoryPagination(t *testing.T) {
 
 func TestFinalizedBackfill(t *testing.T) {
 	ctx := t.Context()
-	db, err := openArchive(ctx, t.TempDir())
-	require.NoError(t, err)
+	db, openErr := Open(ctx, t.TempDir())
+	require.NoError(t, openErr)
 	defer db.Close()
 
 	key := common.HexToHash("0x05")
 	one := common.HexToHash("0x01")
-	h := header{
+	h := Header{
 		Number:    18272987,
 		Hash:      one,
 		StateRoot: common.HexToHash("0xb549ffbc6981571d0606883729c62299d488304ee691267694069846f57c323f"),
 	}
-	next := header{Number: h.Number + 1, Hash: key, ParentHash: h.Hash, StateRoot: h.StateRoot}
+	next := Header{Number: h.Number + 1, Hash: key, ParentHash: h.Hash, StateRoot: h.StateRoot}
 	p := accounts.AccProofResult{
 		Address:      delegator,
 		Nonce:        1,
@@ -155,10 +156,10 @@ func TestFinalizedBackfill(t *testing.T) {
 	}))
 	defer server.Close()
 	n := uint64(h.Number)
-	require.Error(t, backfill(ctx, db, server.URL, n, n+1, false))
-	require.NoError(t, backfill(ctx, db, server.URL, n, n, true))
-	require.NoError(t, backfill(ctx, db, server.URL, n, n, true))
-	got, err := prove(ctx, db, n, []common.Hash{key})
+	require.Error(t, Backfill(ctx, db, server.URL, n, n+1, false))
+	require.NoError(t, Backfill(ctx, db, server.URL, n, n, true))
+	require.NoError(t, Backfill(ctx, db, server.URL, n, n, true))
+	got, err := Prove(ctx, db, n, []common.Hash{key})
 	require.NoError(t, err)
 	require.Equal(t, "0x1", got.StorageProof[0].Value.String())
 }

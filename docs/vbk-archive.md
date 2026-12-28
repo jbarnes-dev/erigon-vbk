@@ -8,10 +8,10 @@ From the fork root with the v3.9.0 build toolchain, run
 
 ```bash
 export GOEXPERIMENT=jsonv2
-gofmt -l cmd/vbk-archive/*.go execution/commitment/witness/proof.go
-go test -count=1 ./cmd/vbk-archive ./execution/commitment/witness
+gofmt -l cmd/vbk-archive/*.go internal/vbkarchive/*.go execution/commitment/witness/proof.go
+go test -count=1 ./cmd/vbk-archive ./internal/vbkarchive ./execution/commitment/witness
 go build -o ./build/bin/vbk-archive ./cmd/vbk-archive
-go tool -modfile=golangci-lint.mod golangci-lint run --config .golangci.yml ./cmd/vbk-archive ./execution/commitment/witness
+go tool -modfile=golangci-lint.mod golangci-lint run --config .golangci.yml ./cmd/vbk-archive ./internal/vbkarchive ./execution/commitment/witness
 go mod tidy -diff
 ```
 
@@ -80,3 +80,103 @@ The first height uses a storage inventory. The second should report 11 net write
 The default backfill still scans each new root. With -incremental, an unknown root and an archived parent trigger eth_getBlockByHash and debug_traceBlockByHash with prestateTracer in diff mode. This replays the entire block. The command checks transaction order, merges repeated writes and loads the prior paths for changed keys from MDBX. Both storage roots must match. New nodes and the height commit together. Existing roots need no trace. Missing predecessors and net deletions use full inventory, since removing a leaf may require resolving a sibling. Trace errors and root mismatches stop before committing the affected height. Repeating without -incremental uses the original inventory path.
 
 The command still needs historical account proofs. Keep Erigon commitment history enabled. Capturing changes during execution and handling unwinds are separate work.
+
+## Stage 2C.1 account capture experiment
+
+`SharedDomainsCommitmentContext.CaptureAccountProof` takes the execution transaction, expected block number, expected state root and an existing address. It reads the saved commitment marker from the same domain view, including in-memory branch writes. A separate sequential witness reader uses the execution reader's pinned view when supplied. The result contains the account fields and owned path bytes suitable for verification after execution moves on. It does not include storage paths.
+
+Call synchronously on a stable domain view after saving the block commitment and applying its pending branch updates. The caller must still have the matching block's state reader. A missing account, pending branches, stale height, incorrect root or invalid proof returns an error. The helper neither flushes the executor nor selects the canonical block. A proof for an accepted state root alone does not establish finality.
+
+Run the offline integration checks with Go 1.27.4 or the fork's compatible build toolchain.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=1 -v -run '^TestCaptureAccountProof' ./db/state/execctx ./rpc/jsonrpc
+```
+
+The batch test exercises a contract, an unrelated account update and a storage update before the domain batch is persisted. The RPC test disables historical proof access on a local test chain and compares the captured result with the latest account proof. Both tests cover legacy and v3 commitment. No live endpoint, archive path, node flag or service restart is required.
+
+This experiment adds no automatic execution hook. Parallel execution can dispatch later writes before the current commitment completes. The integration must retain the correct block view until capture finishes, handle deferred branches using the executor's own changeset routing, and reject intermediate roots. Historical backfill still needs its original proof source. Keep production commitment history enabled.
+
+## Stage 2C.2 pinned reads and capture cost
+
+The staged sync test saves block 1, advances the plain account nonce for block 2 and reads block 1 through the calculator's asOfStateReader and version map. It checks that the two views differ and the complete captured proof still matches the original. This simulates the ordering deterministically. It does not exercise concurrent scheduling or unwind.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=1 -v -run '^TestCaptureAccountProof' ./db/state/execctx ./execution/stagedsync ./rpc/jsonrpc
+go test -run '^$' -bench '^BenchmarkCaptureAccountProof$' -benchmem -benchtime=2s -count=3 ./rpc/jsonrpc
+```
+
+The benchmark captures and verifies one existing contract at block 6 on the local test chain. It reuses a warm read transaction and domain view for each trie variant. Compare ns/op, B/op and allocs/op across runs. The nodes/op and proof-bytes/op metrics describe the encoded account path before deduplication. The timer excludes chain setup, storage replay, archive writes and RPC transport. These results cannot predict mainnet block latency.
+
+For future integration, a calculator result can represent a mid-block checkpoint or a batch that skipped intermediate heights. A verified block may still have pending branches routed to its own changeset. Capture requires a complete verified block with those writes applied while the matching reader is pinned. Do not force a flush in the observer. Track provisional captures by block hash, reconcile gaps and promote only finalized canonical blocks. Neither test installs an observer.
+
+## Stage 2C.3 calculator integration test
+
+Run the two-block fixture locally with the Stage 2C.1 and 2C.2 changes applied.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=3 -v -run '^TestCaptureAccountProofCalculator$' ./execution/stagedsync
+```
+
+The test drives the calculator synchronously with transaction and block results. A separate domain batch computes the expected roots and account proofs from the same writes. Block 1 uses isolated commitment writes. Block 2 owns a changeset keyed by block hash and changes only neighboring accounts. The target's storage root must stay constant, its account path must change, and its original proof must still verify.
+
+The test logs whether branches are pending after each calculation. If they are pending on block 2, capture must refuse to consume them. The fixture then performs the executor flush and checks proof equality and changeset size. A run with no pending updates only covers the immediate path for that variant. This test does not cover concurrent dispatch, compute-ahead, reorgs or durable archive ingestion.
+
+## Stage 2C.4 observing a verified incremental fold
+
+The calculator has a synchronous observer for complete, root-checked incremental folds. Only tests install it. The observer runs before the calculator releases the current version map. A matching root alone does not establish canonicality. Batches can skip heights and compute-ahead uses another path.
+
+When branches are pending, CapturePendingAccountProof requires the matching nonzero block hash, height, state root and pinned reader. Its temporary reader consults v3 branch deltas or merges matching legacy writes into private scratch space. It borrows the pending data only while the calculator owns it. It never flushes or takes the executor's update. The original CaptureAccountProof still refuses pending branches.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=3 -v -run '^TestCaptureAccountProofCalculator' ./execution/stagedsync
+```
+
+Both variants must observe the first block immediately and the second with pending writes. The test compares each observed proof against the reference batch and the executor after flush. It also rejects an unrelated block hash and checks that partial and mismatched roots do not reach the observer.
+
+Branch lookup currently scans pending entries per path key. The earlier warm benchmark excludes this work. Measure that cost with realistic branch counts before enabling any live consumer. No CLI option, persistent ingestion, finality tracking or pruning change is included.
+
+## Stage 2C.5 pending branch benchmark
+
+Run on a development host with no live database or RPC endpoint.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -run '^$' -bench '^BenchmarkPendingAccountProof$' -benchmem -benchtime=1s -count=3 ./db/state/execctx
+```
+
+Each case builds a deterministic in-memory trie with the target and 8,192 neighboring accounts. Block 2 changes the nonce of 32, 512 or 8,192 neighbors. Each case compares the complete proof before and after flushing the same block. The timer covers repeated warm capture and verification for just the named mode. Fixture creation, commitment calculation, the flush and equality checks are outside the timer.
+
+For each trie and write count compare the median pending ns/op with the median flushed ns/op. Compare the difference against entries/block, the actual queued branch count before flush in either mode. Nodes/op counts encoded nodes in the account proof. A growing difference with stable path length would justify profiling the pending reader. The workload uses a stable sequential domain view without concurrent execution, storage changes, disk reads from a mainnet dataset or archive writes. It does not measure node throughput.
+
+## Stage 2D.1 account and storage capture
+
+The optional calculator observer now receives an owned provisional record with block number, hash, state root, account proof and candidate storage words for one address. Only tests install it. Capture errors go to the observer and do not change block validity.
+
+The observer enumerates the target's storage keys from the current version map and reads values at the fold's final transaction number. The map uses Keccak-hashed slots and full 32-byte words, matching the incremental archive input. A zero word signals a possible deletion. The map can include unchanged values and does not guarantee a complete net diff. It cannot describe a whole storage wipe, skipped heights or earlier blocks in a batch. Before accepting a new version, replay against the correct parent and require the proof's storage root. Use verified inventory for missing parents, resets, deletions or incomplete replay.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=3 -v -run '^TestCapture(AccountProof|StorageWords)' ./execution/stagedsync
+```
+
+The two-block test starts with empty storage, then keeps one slot, overwrites another and adds a third. It reconstructs the trie from captured words after the branch flush and compares each root with the verified account proof. A separate version map test checks transaction bounds, overwrites, zero words and address filtering. No archive writer or node configuration is connected yet.
+
+## Stage 2D.2 ingesting a finalized capture
+
+The CLI now calls internal/vbkarchive. Its flags, MDBX path, table names and stored record format are unchanged. The existing backfill logic and fixtures moved with the writer. Run the archive and execution tests from the fork root.
+
+```bash
+export GOEXPERIMENT=jsonv2
+go test -count=1 ./internal/vbkarchive
+go test -count=3 -v -run '^TestCaptureAccountProofStorage$' ./execution/stagedsync
+go build -o ./build/bin/vbk-archive ./cmd/vbk-archive
+```
+
+IngestFinalized requires an independently trusted finalized header for the candidate height. The caller must determine canonicality and finality before ingestion. The writer checks the number, hash, parent, state root, delegator proof and archived predecessor. The deployment block can initialize storage from complete captured words. Later blocks reuse a known storage root or replay nonzero writes from the archived parent. Missing parents, unsupported deletions and failed root checks stop ingestion. Use verified backfill to repair gaps. A successful save commits the nodes, storage version and height in one MDBX transaction.
+
+The integration test uses synthetic headers at the first two supported heights. It collects records during execution, passes them to a temporary archive after calculation, checks rejected inputs and replay, then closes and reopens MDBX to prove three slots at both heights. The separate launch test uses the saved mainnet fixture. Neither test contacts a node. No production consumer, finality source or pruning change is enabled.

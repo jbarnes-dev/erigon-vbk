@@ -1,4 +1,4 @@
-package main
+package vbkarchive
 
 import (
 	"bytes"
@@ -65,7 +65,7 @@ func netWrites(rows []traceRow) (map[common.Hash]common.Hash, error) {
 	return out, nil
 }
 
-func traceWrites(ctx context.Context, c *rpc.Client, h header) (map[common.Hash]common.Hash, error) {
+func traceWrites(ctx context.Context, c *rpc.Client, h Header) (map[common.Hash]common.Hash, error) {
 	var block struct {
 		Hash         common.Hash   `json:"hash"`
 		Transactions []common.Hash `json:"transactions"`

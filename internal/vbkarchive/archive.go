@@ -1,4 +1,4 @@
-package main
+package vbkarchive
 
 import (
 	"bytes"
@@ -26,14 +26,15 @@ import (
 )
 
 const (
-	nodes    = "Nodes"
-	heights  = "Heights"
-	versions = "Versions"
+	launchHeight = 18272987
+	nodes        = "Nodes"
+	heights      = "Heights"
+	versions     = "Versions"
 )
 
 var delegator = common.HexToAddress("0x71518580f36FeCEFfE0721F06bA4703218cD7F63")
 
-type header struct {
+type Header struct {
 	Number     hexutil.Uint64 `json:"number"`
 	Hash       common.Hash    `json:"hash"`
 	ParentHash common.Hash    `json:"parentHash"`
@@ -41,11 +42,11 @@ type header struct {
 }
 
 type record struct {
-	Header header
+	Header Header
 	Proof  accounts.AccProofResult
 }
 
-func openArchive(ctx context.Context, path string) (kv.RwDB, error) {
+func Open(ctx context.Context, path string) (kv.RwDB, error) {
 	return mdbx.New(dbcfg.TemporaryDB, log.New()).Durable().Path(filepath.Join(path, "vbk-mainnet-v1")).
 		GrowthStep(16 * datasize.MB).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
@@ -68,8 +69,8 @@ func load(tx kv.Tx, height uint64) (*record, error) {
 	return &r, nil
 }
 
-func checkAccount(h header, p *accounts.AccProofResult) error {
-	if h.Number < 18272987 || h.Hash == (common.Hash{}) || p.Address != delegator || p.Balance == nil || p.StorageHash == (common.Hash{}) {
+func checkAccount(h Header, p *accounts.AccProofResult) error {
+	if h.Number < launchHeight || h.Hash == (common.Hash{}) || p.Address != delegator || p.Balance == nil || p.StorageHash == (common.Hash{}) {
 		return errors.New("missing header or delegator account")
 	}
 	return trie.VerifyAccountProof(h.StateRoot, p)
@@ -98,7 +99,7 @@ func storageNodes(root common.Hash, slots map[common.Hash]common.Hash) (map[comm
 	return out, nil
 }
 
-func save(ctx context.Context, db kv.RwDB, h header, p accounts.AccProofResult, batch map[common.Hash][]byte) error {
+func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, batch map[common.Hash][]byte) error {
 	if err := checkAccount(h, &p); err != nil {
 		return err
 	}
@@ -159,7 +160,7 @@ func nodeReader(tx kv.Tx) func([]byte) ([]byte, error) {
 	}
 }
 
-func prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
+func Prove(ctx context.Context, db kv.RoDB, height uint64, keys []common.Hash) (accounts.AccProofResult, error) {
 	var p accounts.AccProofResult
 	err := db.View(ctx, func(tx kv.Tx) error {
 		r, err := load(tx, height)
@@ -216,7 +217,7 @@ type tableStats struct {
 	PageBytes  uint64 `json:"page_bytes"`
 }
 
-func archiveStats(ctx context.Context, db kv.RoDB) (map[string]tableStats, error) {
+func Stats(ctx context.Context, db kv.RoDB) (map[string]tableStats, error) {
 	result := make(map[string]tableStats)
 	err := db.View(ctx, func(tx kv.Tx) error {
 		for _, table := range []string{heights, versions, nodes} {
