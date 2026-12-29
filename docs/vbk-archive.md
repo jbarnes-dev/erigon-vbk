@@ -490,3 +490,11 @@ The production assembler builds three synthetic Amsterdam blocks with three sign
 The test seeds a prefix of block 1 after initialization, after transaction 0 or immediately before finalization. One parallel execution call completes that block and runs blocks 2 and 3. Only the two complete blocks may produce callbacks. The test checks their hashes, parents, roots, account proofs and storage values. It repeats the transaction-0 case with a prefix in state files and separately with BAL-driven commitment disabled. A wrong receipt root in block 3 must suppress the entire batch, including block 2.
 
 Both trie variants use a recording observer and a synthetic block source with access lists. This tests direct execution after a seeded checkpoint. Stage-managed database reopen is covered separately in Stage 2E.14.
+
+## Stage 2E.16 Steady-state bad-root unwind
+
+`TestCaptureStageRestart` now runs the same invalid block 6 through two paths on both tries. Initial sync returns a wrong-root rejection directly. Steady-state execution returns successfully with a pending bad-block unwind to 5. The test passes that request to `Sync.Run`, which returns the invalid-state-root rejection identifying block 6 by hash and height. Neither rejection may deliver captures.
+
+Inside the rejected transaction, Senders moves from 6 to 5. The sync loop skips the Execution unwind callback because committed execution is still at 3. After rollback, a fresh MDBX open must show Senders at 6, Execution at 3, commitment transaction 7 and slot zero equal to 3. The steady-state retry with the corrected header delivers proofs 4–6. The final reopen checks slot zero equal to 6 alongside the saved progress and commitment.
+
+This exercises unwind dispatch and rollback with a two-stage pipeline. Rewinding already committed execution state to an earlier fork point requires a separate reorg test.

@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -55,6 +56,49 @@ func withCaptureStageDB(t *testing.T, dirs datadir.Dirs, run func(kv.TemporalRwD
 	defer db.Close()
 	require.NoError(t, db.OpenStateSnapshots(t.Context()))
 	run(db)
+}
+
+func captureStageSync(t *testing.T, cfg ExecuteBlockCfg, logger log.Logger) *Sync {
+	t.Helper()
+	// Senders is ahead of Execution and participates in the bad-block unwind.
+	pipeline := []*Stage{
+		{ID: stages.Senders, Unwind: func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, rw kv.TemporalRwTx, _ log.Logger) error {
+			return UnwindSendersStage(u, rw, SendersCfg{blockReader: cfg.blockReader})
+		}},
+		{ID: stages.Execution, Unwind: func(u *UnwindState, s *StageState, sd *execctx.SharedDomains, rw kv.TemporalRwTx, l log.Logger) error {
+			return UnwindExecutionStage(u, s, sd, rw, t.Context(), cfg, l)
+		}},
+	}
+	sync := New(cfg.syncCfg, pipeline, UnwindOrder{stages.Execution, stages.Senders}, nil, logger, stages.ModeApplyingBlocks)
+	require.NoError(t, sync.SetCurrentStage(stages.Execution))
+	return sync
+}
+
+// The search backs off from block 6 to 5, above persisted Execution at 3.
+// Only Senders should move. The caller must roll back the rejected batch.
+func checkCaptureUnwind(t *testing.T, sync *Sync, doms *execctx.SharedDomains, tx kv.TemporalRwTx, bad *types.Block) {
+	t.Helper()
+	end := bad.NumberU64()
+	require.Equal(t, end-1, sync.UnwindPoint())
+	reason := sync.UnwindReason()
+	require.True(t, reason.IsBadBlock())
+	require.Nil(t, reason.ErrOperational)
+	require.NotNil(t, reason.Block)
+	require.Equal(t, bad.Hash(), *reason.Block)
+	more, unwindErr := sync.Run(doms, tx, false, false)
+	require.False(t, more)
+	require.ErrorIs(t, unwindErr, rules.ErrInvalidBlock)
+	var rejected *RejectedBlockError
+	require.ErrorAs(t, unwindErr, &rejected)
+	require.ErrorIs(t, rejected, ErrInvalidStateRootHash)
+	require.Equal(t, end, rejected.Number)
+	require.Equal(t, bad.Hash(), rejected.Hash)
+	require.False(t, sync.HasUnwindPoint())
+	require.NotNil(t, sync.PrevUnwindPoint())
+	require.Equal(t, end-1, *sync.PrevUnwindPoint())
+	senders, err := stages.GetStageProgress(tx, stages.Senders)
+	require.NoError(t, err)
+	require.Equal(t, end-1, senders)
 }
 
 func TestCaptureStageRestart(t *testing.T) {
@@ -97,14 +141,15 @@ func TestCaptureStageRestart(t *testing.T) {
 				}))
 			})
 			for _, cycle := range []struct {
-				name          string
-				before, after uint64
-				reject        bool
+				name           string
+				before, after  uint64
+				reject, steady bool
 			}{
-				{"stop", 0, stop, false},
-				{"reject", stop, stop, true},
-				{"retry", stop, end, false},
-				{"caught up", end, end, false},
+				{"stop", 0, stop, false, false},
+				{"reject", stop, stop, true, false},
+				{"unwind", stop, stop, true, true},
+				{"retry", stop, end, false, true},
+				{"caught up", end, end, false, false},
 			} {
 				t.Log(cycle.name)
 				withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
@@ -133,10 +178,21 @@ func TestCaptureStageRestart(t *testing.T) {
 					require.NoError(t, err)
 					defer doms.Close()
 					doms.SetInMemHistoryReads(false)
-					sync := New(cfg.syncCfg, []*Stage{{ID: stages.Execution}}, nil, nil, logger, stages.ModeApplyingBlocks)
-					s, err := sync.StageState(stages.Execution, tx, true, false)
+					sync := captureStageSync(t, cfg, logger)
+					s, err := sync.StageState(stages.Execution, tx, !cycle.steady, false)
 					require.NoError(t, err)
 					require.Equal(t, cycle.before, s.BlockNumber)
+					senders, err := stages.GetStageProgress(tx, stages.Senders)
+					require.NoError(t, err)
+					require.Equal(t, uint64(end), senders)
+					key := dbutils.GenerateStoragePlainKey(target, common.Hash{})
+					value, _, err := tx.GetLatest(kv.StorageDomain, key, kv.GetLatestOptions{})
+					require.NoError(t, err)
+					if cycle.before == 0 {
+						require.Empty(t, value)
+					} else {
+						require.Equal(t, uint256.NewInt(cycle.before).Bytes(), value)
+					}
 					check, err := execctx.NewSharedDomains(ctx, tx, logger)
 					require.NoError(t, err)
 					lastTx, lastBlock, err := check.SeekCommitment(ctx, tx)
@@ -145,7 +201,11 @@ func TestCaptureStageRestart(t *testing.T) {
 					require.Equal(t, cycle.before, lastBlock)
 					require.Equal(t, 2*cycle.before+1, lastTx)
 					err = SpawnExecuteBlocksStage(s, sync, doms, tx, 0, ctx, cfg, logger)
+					require.Equal(t, cycle.steady && cycle.reject, sync.HasUnwindPoint())
 					switch {
+					case cycle.steady && cycle.reject:
+						require.NoError(t, err)
+						checkCaptureUnwind(t, sync, doms, tx, bad)
 					case cycle.reject:
 						var rejected *RejectedBlockError
 						require.ErrorAs(t, err, &rejected)
@@ -175,6 +235,7 @@ func TestCaptureStageRestart(t *testing.T) {
 						require.Equal(t, b.Root(), c.root)
 						require.Equal(t, target, c.proof.Address)
 						require.NoError(t, trie.VerifyAccountProof(b.Root(), c.proof))
+						require.Len(t, c.words, 1)
 						require.Equal(t, common.Hash(uint256.NewInt(n).Bytes32()), c.words[crypto.Keccak256Hash(make([]byte, 32))])
 					}
 					if !cycle.reject {
