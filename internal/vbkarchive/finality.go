@@ -26,6 +26,8 @@ const (
 )
 
 var (
+	// ErrRetiredCapture means the checkpoint already covers a different block.
+	ErrRetiredCapture  = errors.New("capture conflicts with published block")
 	ErrPendingFull     = errors.New("pending queue full")
 	ErrCaptureTooLarge = errors.New("capture too large")
 	ErrCaptureGap      = errors.New("missing canonical capture")
@@ -67,10 +69,35 @@ func Enqueue(ctx context.Context, db kv.RwDB, h Header, proof *accounts.AccProof
 			return loadErr
 		}
 		if stored != nil {
-			if stored.Header != h {
+			if stored.Header == h {
+				return nil
+			}
+			if stored.Header.Hash == h.Hash {
 				return errors.New("capture conflicts with archived header")
 			}
-			return nil
+			if _, err := checkedRecord(tx, stored.Header); err != nil {
+				return err
+			}
+			last, err := checkpoint(tx)
+			if err != nil {
+				return err
+			}
+			if last.Number >= h.Number {
+				return ErrRetiredCapture
+			}
+			// Promotion saves the winner before checkpoint cleanup. Preserve
+			// competing captures in that window just as before ingestion. A
+			// standalone backfill without a queued winner is still a conflict.
+			winner, err := readCandidate(tx, stored.Header)
+			if errors.Is(err, ErrCaptureGap) {
+				return errors.New("capture conflicts with archived header")
+			}
+			if err != nil {
+				return err
+			}
+			if winner.Header != stored.Header {
+				return errors.New("queued winner header mismatch")
+			}
 		}
 		key := candidateKey(h)
 		old, readErr := tx.GetOne(pending, key)

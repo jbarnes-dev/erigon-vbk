@@ -19,7 +19,7 @@ type captureWriter struct {
 	closed              bool
 	queue               chan *accountCapture
 	done                chan struct{}
-	accepted, persisted uint64
+	accepted, processed uint64
 	changed             chan struct{} // shared by flush waiters until the next notification
 }
 
@@ -92,9 +92,13 @@ func (w *captureWriter) run(ctx context.Context, db kv.RwDB) {
 			}
 			h := vbkarchive.Header{Number: hexutil.Uint64(c.number), Hash: c.hash, ParentHash: c.parent, StateRoot: c.root}
 			err = vbkarchive.Enqueue(ctx, db, h, c.proof, c.words)
-			if err == nil {
+			// A competing block can arrive after the poll's flush snapshot
+			// and lose the race to checkpoint publication. There is no work
+			// left for this capture. All other conflicts remain terminal.
+			if err == nil || errors.Is(err, vbkarchive.ErrRetiredCapture) {
+				err = nil
 				w.mu.Lock()
-				w.persisted++
+				w.processed++
 				w.notifyLocked()
 				w.mu.Unlock()
 			} else {
@@ -126,7 +130,7 @@ func (w *captureWriter) Flush(ctx context.Context) error {
 		return err
 	}
 	through := w.accepted
-	for w.persisted < through && w.err == nil {
+	for w.processed < through && w.err == nil {
 		if w.changed == nil {
 			w.changed = make(chan struct{})
 		}

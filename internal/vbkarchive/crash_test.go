@@ -80,8 +80,6 @@ func TestAdvanceProcessExit(t *testing.T) {
 		require.NoError(t, err)
 		t.Fatal("child missed the selected transaction boundary")
 	}
-	binary, err := os.Executable()
-	require.NoError(t, err)
 	for _, phase := range phases {
 		t.Run(phase, func(t *testing.T) {
 			path := t.TempDir()
@@ -96,13 +94,7 @@ func TestAdvanceProcessExit(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, uint64(a.Number), last)
 			}()
-			childCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(childCtx, binary, "-test.run=^TestAdvanceProcessExit$", "--", "vbk-crash-child", phase, path)
-			out, err := cmd.CombinedOutput()
-			var exit *exec.ExitError
-			require.ErrorAs(t, err, &exit, "%s", out)
-			require.Equal(t, crashExit, exit.ExitCode(), "%s", out)
+			crashArchiveChild(t, "TestAdvanceProcessExit", phase, path)
 			db, err := Open(ctx, path)
 			require.NoError(t, err)
 			defer db.Close()
@@ -162,6 +154,62 @@ func TestAdvanceProcessExit(t *testing.T) {
 			p, err := Lookup(ctx, db, delegator, orphan, nil)
 			require.ErrorContains(t, err, "archived header conflict")
 			require.Nil(t, p)
+		})
+	}
+}
+
+func crashArchiveChild(t *testing.T, name, phase, path string) {
+	t.Helper()
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	childCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(childCtx, binary, "-test.run=^"+name+"$", "--", "vbk-crash-child", phase, path)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.Equal(t, crashExit, exit.ExitCode(), "%s", out)
+}
+
+func TestCatchUpProcessExit(t *testing.T) {
+	ctx := t.Context()
+	phases := []string{"ingest", "cleanup", "published"}
+	if flag.Arg(0) == "vbk-crash-child" {
+		require.Equal(t, 3, flag.NArg())
+		phase, path := flag.Arg(1), flag.Arg(2)
+		require.Contains(t, phases, phase)
+		require.NotEmpty(t, path)
+		source := readHistoricalRPC(t)
+		db, err := OpenExclusive(ctx, path)
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = CatchUp(ctx, crashDB{db, phase}, source.client(t), 1)
+		require.NoError(t, err)
+		t.Fatal("child missed the selected transaction boundary")
+	}
+	for _, phase := range phases {
+		t.Run(phase, func(t *testing.T) {
+			path := t.TempDir()
+			s := readHistoricalRPC(t)
+			s.seed(t, path)
+			crashArchiveChild(t, "TestCatchUpProcessExit", phase, path)
+			func() {
+				db, err := OpenExclusive(ctx, path)
+				require.NoError(t, err)
+				defer db.Close()
+				s.checkInterrupted(t, db, phase)
+				last, err := CatchUp(ctx, db, s.client(t), 3)
+				require.NoError(t, err)
+				require.Equal(t, uint64(launchHeight+3), last)
+				if phase == "ingest" {
+					require.Equal(t, []uint64{launchHeight + 1, launchHeight + 2}, s.requests)
+					require.Equal(t, 1, s.pages)
+				} else {
+					require.Equal(t, []uint64{launchHeight + 2}, s.requests)
+					require.Zero(t, s.pages)
+				}
+			}()
+			s.verify(t, path)
 		})
 	}
 }

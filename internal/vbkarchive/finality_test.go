@@ -166,3 +166,53 @@ func TestFinalityQueue(t *testing.T) {
 	_, err = Prove(ctx, db, uint64(c.Number), []common.Hash{common.HexToHash("0x05")})
 	require.NoError(t, err)
 }
+
+func TestLateCapture(t *testing.T) {
+	ctx := t.Context()
+	f := readBootstrapFixture(t)
+	f.Proof.StorageProof = nil
+	h := f.Header
+	sibling := h
+	sibling.Hash[0] ^= 1
+	db, err := Open(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+	// Between ingestion and checkpoint cleanup the winner is still queued.
+	require.NoError(t, Enqueue(ctx, db, h, &f.Proof, f.Slots))
+	require.NoError(t, IngestFinalized(ctx, db, h, h, &f.Proof, f.Slots))
+	require.NoError(t, Enqueue(ctx, db, sibling, &f.Proof, f.Slots))
+	status, err := InspectRecovery(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), status.Pending)
+	require.Zero(t, status.Checkpoint)
+	require.Equal(t, &h.Hash, status.SavedNextHash)
+	_, err = Advance(ctx, db, finalityServer(t, h, h), 1)
+	require.NoError(t, err)
+	require.ErrorIs(t, Enqueue(ctx, db, sibling, &f.Proof, nil), ErrRetiredCapture)
+	require.NoError(t, Enqueue(ctx, db, h, &f.Proof, nil))
+	bad := h
+	bad.ParentHash[0] ^= 1
+	require.ErrorContains(t, Enqueue(ctx, db, bad, &f.Proof, nil), "conflicts with archived header")
+	invalid := f.Proof
+	invalid.Nonce++
+	err = Enqueue(ctx, db, sibling, &invalid, nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRetiredCapture)
+	status, err = InspectRecovery(ctx, db)
+	require.NoError(t, err)
+	require.Zero(t, status.Pending)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(versions, f.Proof.StorageHash[:]) }))
+	require.ErrorContains(t, Enqueue(ctx, db, sibling, &f.Proof, nil), "missing storage inventory")
+}
+
+func TestLateUnpublishedBackfill(t *testing.T) {
+	ctx := t.Context()
+	f := readBootstrapFixture(t)
+	db, err := Open(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, RepairInventory(ctx, db, f.Header, &f.Proof, f.Slots))
+	sibling := f.Header
+	sibling.Hash[0] ^= 1
+	require.ErrorContains(t, Enqueue(ctx, db, sibling, &f.Proof, nil), "conflicts with archived header")
+}

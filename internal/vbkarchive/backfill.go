@@ -84,14 +84,6 @@ func inventory(ctx context.Context, c *rpc.Client, h Header, pinned *Header) (ma
 	return nil, errors.New("storage exceeds 128 pages")
 }
 
-func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, incremental bool) error {
-	h, headerErr := getHeader(ctx, c, n)
-	if headerErr != nil {
-		return headerErr
-	}
-	return captureHeader(ctx, c, db, h, incremental, nil)
-}
-
 // captureHeader verifies the account against the caller's pinned header
 // and rechecks canonicality before saving any new data.
 func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, incremental bool, successor *Header) error {
@@ -204,7 +196,18 @@ func backfill(ctx context.Context, db kv.RwDB, c *rpc.Client, start, end uint64,
 		return errors.New("require deployed delegator and finalized successor")
 	}
 	for n := start; n <= end; n++ {
-		if err := capture(ctx, c, db, n, incremental); err != nil {
+		h, err := getHeader(ctx, c, n)
+		if err != nil {
+			return fmt.Errorf("block %d: %w", n, err)
+		}
+		var successor *Header
+		if n+1 == uint64(finalized.Number) {
+			if finalized.ParentHash != h.Hash {
+				return fmt.Errorf("block %d: finalized parent mismatch", n)
+			}
+			successor = &finalized
+		}
+		if err := captureHeader(ctx, c, db, h, incremental, successor); err != nil {
 			return fmt.Errorf("block %d: %w", n, err)
 		}
 		fmt.Fprintf(os.Stderr, "covered %d\n", n)

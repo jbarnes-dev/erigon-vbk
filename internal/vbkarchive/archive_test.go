@@ -256,7 +256,14 @@ func TestFinalizedBackfill(t *testing.T) {
 		require.Zero(t, status.Checkpoint)
 		require.Nil(t, status.SavedNextHash)
 	}
+	drift, proofRead = "successor", false
+	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "finalized successor changed")
 	drift, proofRead = "", false
+	tagged.ParentHash[0] ^= 1
+	next = tagged
+	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "finalized parent mismatch")
+	next.ParentHash = h.Hash
+	tagged = next
 	require.Error(t, backfill(ctx, db, c, n, n+1, false))
 	tagged.Hash = common.Hash{}
 	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "unavailable finalized header")

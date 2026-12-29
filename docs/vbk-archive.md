@@ -611,3 +611,28 @@ Run the regression tests from the fork root.
 go test -count=1 -run '^TestCaptureStageFinality$' ./execution/stagedsync
 go test -count=1 -run 'Test(CatchUp|FinalizedBackfill)' ./internal/vbkarchive ./cmd/vbk-archive
 ```
+
+## Stages 2E.27–2E.29 Historical recovery and late captures
+
+### Historical RPC replay
+
+The fixture in `internal/vbkarchive/testdata/launch_successors.json` contains mainnet data read from etherone on 2026-12-28. It includes the number, hash, parent and state root for blocks 18272987–18272990, the delegator proofs for slots 5 and 999 at the last three heights and the storage inventory at transaction index zero of 18272989. The tests use the existing launch fixture for 18272987 and simulate a finalized tip of 18272990. They run offline.
+
+The first successor changes the storage root. Catch-up rebuilds it from the inventory and reuses it for the next gap. A malformed second proof must preserve the published prefix. After reopening, the command requests only the failed height and processes the queued tip. A read-only comparison checks account and storage proofs against the recorded responses. Ordinary backfill also checks the pinned finalized header when it is the immediate successor of the block being fetched. Earlier heights still require the separate bootstrap or recovery scan for publication.
+
+### Process exit during catch-up
+
+A child opens the archive exclusively and exits without cleanup during repair of 18272988. The reset points are the height write before ingestion commits, the checkpoint write before cleanup commits and the return from a successful publication commit. The parent checks proof visibility, root nodes, inventory, checkpoint and pending counts. Only the first case requires another inventory request. A saved proof remains unpublished until cleanup succeeds. These tests exercise process exit on one host. They do not simulate power loss.
+
+### Late competing blocks
+
+A poll waits for the captures accepted when its flush starts. Another capture may arrive while that poll is publishing. Before checkpoint cleanup, a competing capture can still join a queued winner at the same height. Cleanup retires both. After publication, a different hash at a covered height returns `ErrRetiredCapture` after account proof and stored record checks. The private writer counts this as processed and continues with later blocks. No new pending record is needed.
+
+A contradictory header for the same hash, a failed proof check, an unreadable winning record or a conflicting standalone backfill still stops the writer. Follow the session shutdown and recovery procedure above. Production capture and public proof routing remain disabled.
+
+Run from the fork root with the pilot toolchain.
+
+```bash
+go test -count=1 -run 'Test(CatchUpHistorical|CatchUpProcessExit|LateCapture|LateUnpublishedBackfill|FinalizedBackfill)$' ./internal/vbkarchive
+go test -race -count=3 -run '^TestCaptureLateSibling$' ./execution/stagedsync
+```
