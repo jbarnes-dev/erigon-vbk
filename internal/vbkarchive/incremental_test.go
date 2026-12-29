@@ -131,3 +131,40 @@ func TestTraceWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[common.Hash]common.Hash{crypto.Keccak256Hash(key[:]): value}, writes)
 }
+
+func TestEmptyBlockTrace(t *testing.T) {
+	h := Header{Hash: common.Hash{1}}
+	for _, tc := range []struct {
+		name  string
+		rows  any
+		valid bool
+	}{{"missing", nil, false}, {"empty", []traceRow{}, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ID     json.RawMessage
+					Method string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				result := tc.rows
+				if req.Method == "eth_getBlockByHash" {
+					result = map[string]any{"hash": h.Hash, "transactions": []common.Hash{}}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+					t.Error(err)
+				}
+			}))
+			writes, err := traceWrites(t.Context(), client, h)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Empty(t, writes)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

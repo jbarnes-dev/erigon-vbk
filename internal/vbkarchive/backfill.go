@@ -188,29 +188,36 @@ func Backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64, in
 }
 
 func backfill(ctx context.Context, db kv.RwDB, c *rpc.Client, start, end uint64, incremental bool) error {
+	_, err := runBackfill(ctx, db, c, start, end, incremental)
+	return err
+}
+
+// Count the contiguous prefix including revalidated heights so a failed
+// measurement can report progress even if its stats scan was canceled.
+func runBackfill(ctx context.Context, db kv.RwDB, c *rpc.Client, start, end uint64, incremental bool) (uint64, error) {
 	finalized, err := finalizedHeader(ctx, c)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if start < launchHeight || start > end || end >= uint64(finalized.Number) {
-		return errors.New("require deployed delegator and finalized successor")
+		return 0, errors.New("require deployed delegator and finalized successor")
 	}
 	for n := start; n <= end; n++ {
 		h, err := getHeader(ctx, c, n)
 		if err != nil {
-			return fmt.Errorf("block %d: %w", n, err)
+			return n - start, fmt.Errorf("block %d: %w", n, err)
 		}
 		var successor *Header
 		if n+1 == uint64(finalized.Number) {
 			if finalized.ParentHash != h.Hash {
-				return fmt.Errorf("block %d: finalized parent mismatch", n)
+				return n - start, fmt.Errorf("block %d: finalized parent mismatch", n)
 			}
 			successor = &finalized
 		}
 		if err := captureHeader(ctx, c, db, h, incremental, successor); err != nil {
-			return fmt.Errorf("block %d: %w", n, err)
+			return n - start, fmt.Errorf("block %d: %w", n, err)
 		}
 		fmt.Fprintf(os.Stderr, "covered %d\n", n)
 	}
-	return nil
+	return end - start + 1, nil
 }

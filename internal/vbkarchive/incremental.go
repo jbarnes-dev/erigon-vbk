@@ -85,7 +85,7 @@ func traceWrites(ctx context.Context, c *rpc.Client, h Header) (map[common.Hash]
 	if err := c.CallContext(ctx, &rows, "debug_traceBlockByHash", h.Hash, opts); err != nil {
 		return nil, err
 	}
-	if len(rows) != len(block.Transactions) {
+	if rows == nil || len(rows) != len(block.Transactions) {
 		return nil, errors.New("incomplete block trace")
 	}
 	for i, row := range rows {

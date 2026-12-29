@@ -147,3 +147,34 @@ func TestCatchUpExclusive(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 }
+
+func TestMeasureCommand(t *testing.T) {
+	ctx, path := t.Context(), t.TempDir()
+	var output bytes.Buffer
+	for _, args := range [][]string{nil, {"1"}, {"bad", "1"}, {"18272987", "bad"}, {"18272986", "18272987"}, {"18272987", "18273499"}} {
+		require.Error(t, measure(ctx, path, "://invalid", args, time.Second, false, &output))
+	}
+	args := []string{"18272987", "18272988"}
+	require.Error(t, measure(ctx, path, "://invalid", args, 0, false, &output))
+	files, err := os.ReadDir(path)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.Empty(t, output.String())
+	// The server has no chain data. A failed run still produces parseable
+	// diagnostics and releases the exclusive handle.
+	srv := rpc.NewServer(1, false, false, false, log.New(), 0)
+	defer srv.Stop()
+	server := httptest.NewServer(srv)
+	defer server.Close()
+	require.Error(t, measure(ctx, path, server.URL, args, 5*time.Second, true, &output))
+	var report vbkarchive.Measurement
+	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+	require.False(t, report.Complete)
+	require.True(t, report.Incremental)
+	require.Zero(t, report.Covered)
+	require.Equal(t, int64(1), report.Methods["eth_chainId"].Calls)
+	require.Equal(t, report.Before, report.After)
+	db, err := vbkarchive.OpenExclusive(ctx, path)
+	require.NoError(t, err)
+	db.Close()
+}

@@ -22,10 +22,13 @@ func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
-	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for catch-up, health, lookup, recovery-status or shadow")
+	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for measure, catch-up, health, lookup, recovery-status or shadow")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | measure FIRST LAST | proof HEIGHT [0xWORD ...]")
+	}
+	if flag.Arg(0) == "measure" {
+		return measure(ctx, *path, *url, flag.Args()[1:], *timeout, *incremental, os.Stdout)
 	}
 	if flag.Arg(0) == "catch-up" {
 		return catchUp(ctx, *path, *url, flag.Args()[1:], *timeout, os.Stderr)
@@ -101,8 +104,34 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, recovery-status, health, lookup, shadow, bootstrap, recover, catch-up, advance, backfill or proof")
+		return errors.New("expected stats, recovery-status, health, lookup, shadow, bootstrap, recover, catch-up, advance, backfill, measure or proof")
 	}
+}
+
+func measure(ctx context.Context, path, url string, args []string, timeout time.Duration, incremental bool, output io.Writer) error {
+	if len(args) != 2 || timeout <= 0 {
+		return errors.New("expected measure FIRST LAST and positive timeout")
+	}
+	first, err := strconv.ParseUint(args[0], 10, 64)
+	if err != nil {
+		return err
+	}
+	last, err := strconv.ParseUint(args[1], 10, 64)
+	if err != nil {
+		return err
+	}
+	if err := vbkarchive.ValidateMeasurement(first, last); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	db, err := vbkarchive.OpenExclusive(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	report, err := vbkarchive.Measure(ctx, db, url, first, last, incremental)
+	return errors.Join(err, json.NewEncoder(output).Encode(report))
 }
 
 func catchUp(ctx context.Context, path, url string, args []string, timeout time.Duration, output io.Writer) error {

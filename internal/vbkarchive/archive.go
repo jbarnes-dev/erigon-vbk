@@ -98,16 +98,17 @@ func storageNodes(root common.Hash, slots map[common.Hash]common.Hash) (map[comm
 	if got := tree.Hash(); got != root {
 		return nil, fmt.Errorf("storage root mismatch: got %s, want %s", got, root)
 	}
-	out := make(map[common.Hash][]byte)
-	for key := range slots {
-		path, err := tree.Prove(key[:], 0, false)
-		if err != nil {
-			return nil, err
-		}
-		for i, node := range path {
-			if i == 0 || len(node) >= 32 {
-				out[crypto.Keccak256Hash(node)] = node
-			}
+	// The inventory already expanded the entire trie. Traverse it once
+	// instead of generating an overlapping proof for every occupied slot.
+	encoded, err := tree.RLPEncode()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[common.Hash][]byte, len(encoded))
+	for _, node := range encoded {
+		hash := crypto.Keccak256Hash(node)
+		if len(node) >= 32 || hash == root {
+			out[hash] = node
 		}
 	}
 	return out, nil

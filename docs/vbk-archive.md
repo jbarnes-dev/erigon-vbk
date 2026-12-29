@@ -56,6 +56,8 @@ Expect no differences and values 0x1, 0x6, 0x6, 0x8, 0x9. These are registry len
 
 ## Measure the pilot
 
+See [historical backfill measurements and sizing](vbk-backfill-sizing.md) for the bounded `measure FIRST LAST` command, reproducible comparisons and the limits of the full-history projection. It writes to an exclusively owned disposable archive and reports timing and HTTP costs. Use `stats` separately for an existing pilot.
+
 Run `./build/bin/vbk-archive -db "$dir" stats | jq` with the same directory used for backfill. This offline command scans every record in one read transaction. Reserve it for small pilots. Compare with `du -B1 "$dir/vbk-mainnet-v1"` for filesystem allocation.
 
 * `entries` counts records per table. Heights are captured blocks, Versions are distinct storage roots, and Nodes are shared account and storage trie nodes.
