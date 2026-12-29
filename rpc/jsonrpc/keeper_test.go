@@ -1,13 +1,9 @@
 package jsonrpc
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,16 +16,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/vbkarchive"
-	"github.com/erigontech/erigon/rpc"
 )
-
-func keeperServer(t *testing.T, api *APIImpl) *rpc.Server {
-	t.Helper()
-	srv := rpc.NewServer(1, false, false, false, log.New(), 0)
-	t.Cleanup(srv.Stop)
-	require.NoError(t, srv.RegisterName("eth", api))
-	return srv
-}
 
 // The pilot is sparse. Simulate publication only in a private copy of a
 // stopped, single-height pilot. This does not exercise contiguous bootstrap.
@@ -83,45 +70,17 @@ func TestGetProofKeeper(t *testing.T) {
 	m, _, _ := archiveProofChain(t, &h)
 	native := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	archived := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	archived.proofArchive = keeperArchive(t, pilot, anchor)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	// Feed Web3 payloads to the real HTTP handler without opening a listener.
-	// Fail only the second proof of the first pair, then serve both from MDBX.
-	hit, miss := keeperServer(t, archived), keeperServer(t, native)
-	servers := []*rpc.Server{hit, miss, hit, hit}
-	cmd := exec.CommandContext(ctx, "node", "testdata/keeper.cjs", keeper)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	requests, err := cmd.StdoutPipe()
+	hit, stopHit, err := startArchiveRPC(ctx, 0, archived, keeperArchive(t, pilot, anchor), archiveHTTPStatus{}, log.New())
 	require.NoError(t, err)
-	replies, err := cmd.StdinPipe()
+	defer stopHit()
+	miss, stopMiss, err := startArchiveRPC(ctx, 0, native, nil, archiveHTTPStatus{}, log.New())
 	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	defer func() {
-		if t.Failed() {
-			cancel()
-		}
-		waitErr := cmd.Wait()
-		require.NoError(t, waitErr, "%s", stderr.String())
-		require.Contains(t, stderr.String(), "Keeper replay passed")
-	}()
-	lines := bufio.NewScanner(requests)
-	for lines.Scan() {
-		require.NotEmpty(t, servers)
-		var request struct{ Method string }
-		require.NoError(t, json.Unmarshal(lines.Bytes(), &request))
-		require.Equal(t, "eth_getProof", request.Method)
-		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(lines.Bytes()))
-		req.Header.Set("Content-Type", "application/json")
-		res := httptest.NewRecorder()
-		servers[0].ServeHTTP(res, req)
-		servers = servers[1:]
-		require.Equal(t, http.StatusOK, res.Code)
-		var body json.RawMessage
-		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &body))
-		require.NoError(t, json.NewEncoder(replies).Encode(body))
-	}
-	require.NoError(t, lines.Err())
-	require.Empty(t, servers)
+	defer stopMiss()
+
+	cmd := exec.CommandContext(ctx, "node", "testdata/keeper.cjs", keeper, hit, miss)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.Contains(t, string(output), "Keeper replay passed")
 }

@@ -29,6 +29,59 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
+func TestCaptureSlotStage(t *testing.T) {
+	for _, variant := range []struct {
+		name string
+		v3   bool
+	}{{"legacy", false}, {"v3", true}} {
+		t.Run(variant.name, func(t *testing.T) {
+			setAheadFlags(t, false)
+			t.Cleanup(statecfg.SetCommitmentV3(variant.v3))
+			dbg.BatchCommitments = false
+			ctx := t.Context()
+			fx, blocks, _ := captureReorgBranches(t, vbkarchive.CaptureTarget())
+			chain := relinkCaptureBlocks(fx, blocks)
+			db, err := vbkarchive.Open(ctx, t.TempDir())
+			require.NoError(t, err)
+			defer db.Close()
+
+			var slot CaptureSlot
+			run := func() {
+				t.Helper()
+				dirs := datadir.New(t.TempDir())
+				fx.seedCaptureStage(t, dirs, blocks)
+				stage := fx.captureStageRunner(t, dirs, blocks[0], 0, &slot)
+				stage(fx.genesis, nil, false, blocks[len(blocks)-1].NumberU64())
+			}
+			check := func(checkpoint, pending uint64) {
+				t.Helper()
+				status, err := vbkarchive.InspectRecovery(ctx, db)
+				require.NoError(t, err)
+				require.Equal(t, checkpoint, status.Checkpoint)
+				require.Equal(t, pending, status.Pending)
+			}
+			run()
+			check(0, 0)
+			_, err = slot.Advance(ctx, 1)
+			require.Error(t, err)
+			client := captureClient(t, chain[:2])
+			require.NoError(t, slot.Start(db, client))
+			defer slot.Close()
+			require.Error(t, slot.Start(db, client))
+			run()
+			last, err := slot.Advance(ctx, 6)
+			require.NoError(t, err)
+			require.Equal(t, uint64(chain[1].Number), last)
+			require.NoError(t, slot.Err())
+			require.NoError(t, slot.Close())
+			check(last, 4)
+			run()
+			check(last, 4)
+			require.NoError(t, slot.Close())
+		})
+	}
+}
+
 func TestCaptureStageFinality(t *testing.T) {
 	for _, v := range []struct {
 		name string
@@ -52,7 +105,7 @@ func testCaptureStageFinality(t *testing.T) {
 	require.Equal(t, old[:3], chain[:3])
 	base, fork, end := fx.genesis.NumberU64(), a[2].NumberU64(), a[5].NumberU64()
 	fx.seedCaptureStage(t, dirs, a)
-	stage := fx.captureStageRunner(t, dirs, a[0], fork)
+	stage := fx.captureStageRunner(t, dirs, a[0], fork, nil)
 	run := func(tip *types.Block, sink *accountObserver, unwind bool) { t.Helper(); stage(tip, sink, unwind, end) }
 	open := func(run func(kv.RwDB)) {
 		t.Helper()
@@ -180,7 +233,7 @@ func (fx *resumeBALFixture) seedCaptureStage(t *testing.T, dirs datadir.Dirs, in
 	})
 }
 
-func (fx *resumeBALFixture) captureStageRunner(t *testing.T, dirs datadir.Dirs, first *types.Block, fork uint64) func(*types.Block, *accountObserver, bool, uint64) {
+func (fx *resumeBALFixture) captureStageRunner(t *testing.T, dirs datadir.Dirs, first *types.Block, fork uint64, slot *CaptureSlot) func(*types.Block, *accountObserver, bool, uint64) {
 	t.Helper()
 	ctx, logger := t.Context(), log.New()
 	base := fx.genesis.NumberU64()
@@ -196,7 +249,7 @@ func (fx *resumeBALFixture) captureStageRunner(t *testing.T, dirs datadir.Dirs, 
 			require.NoError(t, err)
 			defer doms.Close()
 			doms.SetInMemHistoryReads(false)
-			cfg := fx.executionConfig(t, db, dirs, first)
+			cfg := fx.executionConfig(t, db, dirs, first).WithCapture(slot)
 			cfg.blockReader = freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
 			cfg.readAheader = exec.NewBlockReadAheader()
 			cfg.syncCfg.AlwaysGenerateChangesets = true
@@ -212,7 +265,7 @@ func (fx *resumeBALFixture) captureStageRunner(t *testing.T, dirs datadir.Dirs, 
 			root, err := doms.GetCommitmentContext().Trie().RootHash()
 			require.NoError(t, err)
 			require.Equal(t, tip.Root(), common.BytesToHash(root))
-			if sink == nil {
+			if sink == nil && slot == nil {
 				return
 			}
 			if unwind {

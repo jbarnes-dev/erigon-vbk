@@ -1,5 +1,7 @@
 # Native BridgeKeeper archive pilot
 
+For the optional embedded node service, see [Live capture and private RPC](#live-capture-and-private-rpc). Earlier stage notes describe the experiments leading to that integration. All capture and private routing remain off by default.
+
 This standalone command reads a trusted Ethereum mainnet Erigon endpoint. It needs eth and debug, retained historical proofs and Erigon raw storage order. Keep the current fixed pruning settings and commitment files. No Erigon restart, signing key, node database access or Keeper change is required.
 
 ## Build and check
@@ -129,7 +131,7 @@ The test logs whether branches are pending after each calculation. If they are p
 
 ## Stage 2C.4 observing a verified incremental fold
 
-The calculator has a synchronous observer for complete, root-checked incremental folds. Only tests install it. The observer runs before the calculator releases the current version map. A matching root alone does not establish canonicality. Batches can skip heights. See Stage 2E.3 for compute-ahead.
+The calculator has a synchronous observer for complete, root-checked incremental folds. The embedded service installs it only when explicitly enabled. The observer runs before the calculator releases the current version map. A matching root alone does not establish canonicality. Batches can skip heights. See Stage 2E.3 for compute-ahead.
 
 When branches are pending, CapturePendingAccountProof requires the matching nonzero block hash, height, state root and pinned reader. Its temporary reader consults v3 branch deltas or merges matching legacy writes into private scratch space. It borrows the pending data only while the calculator owns it. It never flushes or takes the executor's update. The original CaptureAccountProof still refuses pending branches.
 
@@ -157,7 +159,7 @@ For each trie and write count compare the median pending ns/op with the median f
 
 ## Stage 2D.1 account and storage capture
 
-The optional calculator observer now receives an owned provisional record with block number, hash, state root, account proof and candidate storage words for one address. Only tests install it. Capture errors go to the observer and do not change block validity.
+The optional calculator observer now receives an owned provisional record with block number, hash, state root, account proof and candidate storage words for one address. The embedded service installs it only when explicitly enabled. Capture errors go to the observer and do not change block validity.
 
 The observer enumerates the target's storage keys from the current version map and reads values at the fold's final transaction number. The map uses Keccak-hashed slots and full 32-byte words, matching the incremental archive input. A zero word signals a possible deletion. The map can include unchanged values and does not guarantee a complete net diff. It cannot describe a whole storage wipe, skipped heights or earlier blocks in a batch. Before accepting a new version, replay against the correct parent and require the proof's storage root. Use verified inventory for missing parents, resets, deletions or incomplete replay.
 
@@ -286,7 +288,7 @@ For each height, the command compares the archived header to the numbered source
 
 ## Stage 2E.3 provisional capture during compute-ahead
 
-Only tests install the observer. For a block computed ahead from its block access list (BAL), the calculator waits for a complete execution result with a header and no execution error. The block hash, expected root and last transaction number must match the verified request. The result supplies the parent hash. The calculator reads the proof and storage words from the same pinned BAL view before starting the next block. It leaves any pending commitment writes for the normal changeset flush.
+The observer is optional. For a block computed ahead from its block access list (BAL), the calculator waits for a complete execution result with a header and no execution error. The block hash, expected root and last transaction number must match the verified request. The result supplies the parent hash. The calculator reads the proof and storage words from the same pinned BAL view before starting the next block. It leaves any pending commitment writes for the normal changeset flush.
 
 The apply loop can still reject receipts or the BAL after this callback. Treat captures as provisional until canonical finality and storage-root verification. Rejected execution results and partial blocks are skipped. Incremental folds also skip partial blocks at a batch boundary and on explicit compute requests. A batch can omit intermediate heights. Debug BAL shadow recomputation skips compute-ahead capture. Check continuity and fill gaps before advancing the archive.
 
@@ -313,7 +315,7 @@ The three-block test drives the calculator, asynchronous writer and reopened MDB
 
 ## Stage 2E.5 parallel execution validation
 
-Only tests configure the private execution observer. In applying-blocks mode with commitment enabled, the calculator holds up to 16 owned captures per ExecV3 invocation. The calculator can finish before receipt and block access list validation. ExecV3 waits for the calculator and apply loop to stop, checks the execution outcome and runs its final checks before passing any captures to the sink.
+The private execution observer is optional. In applying-blocks mode with commitment enabled, the calculator holds up to 16 owned captures per ExecV3 invocation. The calculator can finish before receipt and block access list validation. ExecV3 waits for the calculator and apply loop to stop, checks the execution outcome and runs its final checks before passing any captures to the sink.
 
 - An invalid block anywhere in the batch discards all its captures, including earlier successful blocks and any speculative successors. Execution errors, cancellation observed before release and finalization failures also suppress delivery. Fork validation and execution without commitments skip capture.
 - A successful resumable batch may release captures through the last applied height. Capture errors, overflow or a record past that boundary yield one sink error and no records. The execution verdict is independent of the sink. This limit can be reached during long sync batches and does not change how Erigon schedules them.
@@ -346,7 +348,7 @@ The CLI supports only the delegator and full-width slot keys. Future RPC integra
 
 ## Stage 2E.7 private eth_getProof integration
 
-Only package tests attach a read-only archive to Erigon's API implementation. There is no flag, startup wiring or change to production retention. Keep full commitment history.
+Package tests exercise a read-only archive. The embedded service below uses the same lookup against a local archive shared with its writer. Keep full commitment history.
 
 ```bash
 go test -race -count=2 -run '^TestGetProofArchive$' ./rpc/jsonrpc
@@ -379,9 +381,9 @@ go test -v -count=1 -run '^TestGetProofKeeper$' ./rpc/jsonrpc
 
 Both variables unset skips the test. The test copies the pilot data file to a temporary directory, injects a single simulated checkpoint into the copy and reopens it read-only. Never point the test at a live writer. The fixture in `rpc/jsonrpc/testdata/keeper.json` includes the full historical header, contract call responses and both reference proofs. The test checks the header hash and uses synthetic successors and forkchoice with native commitment history disabled.
 
-Keeper receives recorded responses for connectivity, block and contract queries. The test passes Web3 proof requests through child process pipes into Erigon's HTTP handler using Go's HTTP test recorder. It checks request order, address, selector, full-width slots, response IDs and complete proofs, including values. With the archive detached for just the second request, Keeper must return the native pruning failure without a partial export. With the archive attached for both, fresh Keeper output must match both recorded exports, including 5934 and 5722 serialized proof bytes. A fixed digest also checks the baseline output.
+Keeper receives recorded responses for connectivity, block and contract queries. Node sends Web3 proof requests to two test-owned IPv4 loopback HTTP listeners using the original payloads. It checks request order, address, selector, full-width slots, response IDs and complete proofs, including values. With the archive detached for just the second request, Keeper must return the native pruning failure without a partial export. With the archive attached for both, fresh Keeper output must match both recorded exports, including 5934 and 5722 serialized proof bytes. A fixed digest also checks the baseline output.
 
-This covers one historical request through the private handler. It does not demonstrate a contiguous backfill, network transport, live contract reads, remote KV consistency or acceptance by verusd. Keep production routing and retention unchanged.
+This covers one historical request through the private handler. It does not demonstrate a contiguous backfill, remote transport, live contract reads, remote KV consistency or acceptance by verusd. Keep production routing and retention unchanged.
 
 ## Stage 2E.9 caller rollback after proof delivery
 
@@ -562,7 +564,7 @@ Stage 2E.20 covers offline inspection of those three states, partial recovery, e
 
 ## Stages 2E.21–2E.23 Private capture sessions
 
-A private staged-sync session connects the execution observer, bounded writer and caller-driven finality checks across multiple execution batches. Only tests create sessions. There is no node flag, autonomous poller or public RPC change. Keep production capture disabled and retain the original commitment history.
+A private staged-sync session connects the execution observer, bounded writer and caller-driven finality checks across multiple execution batches. The embedded service below owns one session and its poller. Keep production capture disabled and retain the original commitment history.
 
 ### Ownership and shutdown
 
@@ -664,3 +666,49 @@ go test -count=1 -run '^Test(Advance|Recover|Scan|CatchUp|Bootstrap)' ./internal
 ```
 
 This completes offline testing for these scenarios. The subprocess exits exercise application crashes on one host. Power loss, live consensus reorgs and continuous production operation remain untested. Keep production capture disabled, retain the existing history and measure historical backfill on disposable archives before planning a cutover.
+
+## Live capture and private RPC
+
+This is an opt-in integration for an isolated, synchronized Ethereum mainnet Erigon instance. Keep the existing pruning floors and full commitment history. A full historical backfill and continuous live validation are still outstanding. Leave production flags and Keeper routing unchanged.
+
+### Start with a prepared archive
+
+1. Complete backfill and bootstrap separately with a trusted reference and a finalized checkpoint. Stop all archive tools. Use the parent directory containing `vbk-mainnet-v1/mdbx.dat`. Keep it outside temporary directories and separate from chaindata. The directory must be on local storage with access limited to trusted users.
+2. Check the local node has a canonical, executed finalized header and the same chain as the checkpoint. Keep the checkpoint close to finality. The ancestry limit is 4096 heights and the durable pending queue holds 1024 entries. For large gaps, finish offline catch-up first.
+3. Add **both** arguments to the isolated node's existing command, for example `--vbk.archive=/srv/vbk-shadow --vbk.proof.port=9545`. Omitting both keeps the service disabled. Use an unused TCP port from 1 through 65535. No additional public modules are needed.
+
+Startup checks the configured chain ID and genesis hash, opens the archive exclusively, validates the checkpoint against local forkchoice and checks the next candidate. A gap is recoverable. An unfinished scan, full queue, missing checkpoint, unavailable or conflicting finality, invalid candidate or busy port fails startup. A saved unpublished successor must be finalized and is completed before intake starts. This can advance the checkpoint even if a later port bind fails.
+
+### Monitor and compare
+
+Only local clients on the same host should use this unauthenticated listener. Do not expose it with a proxy, port forwarding or a container port mapping. HTTP requires POST to the literal IPv4 address and port, without an Origin header. The listener accepts one request at a time, up to eight calls per batch and 128 KiB per request. A busy listener returns HTTP 503. Use a trusted host.
+
+```bash
+curl --fail --silent --show-error --noproxy '*' http://127.0.0.1:9545 \
+  -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"vbk_status","params":[]}'
+```
+
+- `checkpoint`, `pending` and `pendingFull` describe local durable progress. `writerFailed` reports a terminal intake error. `lastPollUnix`, `state` and `finalized` describe the last completed poll. Zero timestamps mean startup and zero finalized means no successful tip read for that poll.
+- Expect `starting`, then `ok` or `catching_up`. A `gap` at the tip can clear after another block finalizes. Investigate persistent gaps, `error`, a stale poll time, a full queue, increasing lag or any writer failure. Inspect Erigon logs for details. Check writer health separately from the last poll result.
+- Compare historical `eth_getProof` responses against the regular endpoint at the same finalized block hash. The private handler respects the state floor and validates the canonical header before reading published proofs. Native fallback still serves eligible misses, so a successful response alone cannot demonstrate coverage. Check the checkpoint and run offline shadow verification as well. A published conflict returns an error.
+- The endpoint allows only `eth_getProof` and `vbk_status`. It cannot serve the rest of Keeper's RPC traffic. Public HTTP, authenticated APIs and standalone rpcdaemon retain their existing behavior. Remote KV routing remains out of scope.
+
+### Publication and recovery
+
+The canonical applying pipeline attaches a session after startup. Fork validation and block building stay detached. Existing receipt, commitment and complete-block checks apply. The writer accepts provisional proofs without waiting for archive I/O on the execution goroutine.
+
+A single poller runs immediately and every 12 seconds with a 30-second context per poll. It flushes the accepted prefix and advances up to 64 heights. On a missing candidate it can process up to eight additional heights using native local reads, including the already executed tail between bootstrap and startup. The in-process client checks the actual finalized hash, canonical ancestry and execution progress. Recovery uses a separate native proof API and reads changed inventories at transaction zero of a verified finalized successor. The newest missing height waits for a successor. No external RPC URL is used.
+
+Live gap repair saves the proof, retires competing captures and publishes the checkpoint in one MDBX transaction. A canonical candidate arriving during recovery aborts that transaction for normal validation on the next poll. Ordinary queued promotion and offline catch-up retain their existing crash recovery protocol.
+
+On shutdown, Erigon cancels and joins the private readers and poller, drains detached execution, then drains accepted captures before closing the archive. For a terminal writer error, stop the isolated node, run offline recovery status and the appropriate catch-up or scan procedure above, then restart. To disable the service, remove both arguments. Retain the archive for investigation.
+
+### Local verification
+
+```bash
+go test -count=1 -run 'TestVBK' ./node/cli ./node/eth
+go test -race -count=2 -run 'TestRepairTail|TestCaptureSlotStage|TestArchiveRPCShutdown|TestGetProofArchive' ./internal/vbkarchive ./execution/stagedsync ./rpc/jsonrpc
+```
+
+The service fixture uses local MDBX, synthetic canonical headers over the recorded launch root, a simulated native tail proof and a real loopback client. The historical repair fixture exercises a changed root and actual recorded inventory. The Keeper replay above uses real HTTP for proofs and recorded contract reads. None of these tests starts a synchronized live mainnet node.

@@ -238,7 +238,7 @@ func finalizedHeader(ctx context.Context, client *rpc.Client) (Header, error) {
 // Advance polls trusted mainnet RPC once and processes at most limit consecutive
 // heights. The return value is the last durable checkpoint, or zero before launch.
 func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (uint64, error) {
-	return advance(ctx, db, client, limit, false)
+	return advance(ctx, db, client, limit, noRepair)
 }
 
 // CatchUp is an offline operation with exclusive archive ownership. It
@@ -248,10 +248,28 @@ func CatchUp(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) 
 	if limit == 0 || limit > 4096 {
 		return 0, errors.New("catch-up limit must be 1 to 4096")
 	}
-	return advance(ctx, db, client, limit, true)
+	return advance(ctx, db, client, limit, offlineRepair)
 }
 
-func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, repair bool) (uint64, error) {
+type repairMode uint8
+
+const (
+	noRepair repairMode = iota
+	offlineRepair
+	liveRepair
+)
+
+// RepairTail fills a small gap for the sole live publisher. Enqueue can
+// continue while local history is read. A newly arrived canonical capture
+// takes precedence on the next poll, including its usual validation.
+func RepairTail(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (uint64, error) {
+	if limit == 0 || limit > 8 {
+		return 0, errors.New("live repair limit must be 1 to 8")
+	}
+	return advance(ctx, db, client, limit, liveRepair)
+}
+
+func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, repair repairMode) (uint64, error) {
 	if limit == 0 {
 		return 0, errors.New("positive advance limit required")
 	}
@@ -274,7 +292,10 @@ func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, 
 		if err != nil {
 			return err
 		}
-		if repair && cursor.Last.Number != 0 {
+		if repair == liveRepair && n == 0 {
+			return errors.New("live repair requires a checkpoint")
+		}
+		if repair != noRepair && cursor.Last.Number != 0 {
 			return errors.New("finish archive scan before catch-up")
 		}
 		return nil
@@ -306,11 +327,28 @@ func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, 
 		h := path[i]
 		promoteErr := promote(ctx, db, last, h, cursor)
 		// The path is in reverse order. Never fetch inventory beyond finality.
-		if repair && i > 0 && errors.Is(promoteErr, ErrCaptureGap) {
-			if err := captureHeader(ctx, client, db, h, false, &path[i-1]); err != nil {
+		if repair != noRepair && i > 0 && errors.Is(promoteErr, ErrCaptureGap) {
+			var publish func(kv.RwTx) error
+			if repair == liveRepair {
+				// No sibling may observe the repaired height before publication.
+				publish = func(tx kv.RwTx) error {
+					found, err := tx.Has(pending, candidateKey(h))
+					if err != nil {
+						return err
+					}
+					if found {
+						return ErrCaptureGap
+					}
+					return publishHeight(tx, last, h, cursor)
+				}
+			}
+			if err := captureHeader(ctx, client, db, h, false, &path[i-1], publish); err != nil {
 				return n, fmt.Errorf("backfill height %d: %w", h.Number, err)
 			}
-			promoteErr = promote(ctx, db, last, h, cursor)
+			promoteErr = nil
+			if publish == nil {
+				promoteErr = promote(ctx, db, last, h, cursor)
+			}
 		}
 		if promoteErr != nil {
 			return n, fmt.Errorf("height %d: %w", h.Number, promoteErr)
@@ -399,65 +437,68 @@ func promote(ctx context.Context, db kv.RwDB, last, h Header, cursor scan) error
 			return err
 		}
 	}
-	return db.Update(ctx, func(tx kv.RwTx) error {
-		current, err := checkpoint(tx)
-		if err != nil {
+	return db.Update(ctx, func(tx kv.RwTx) error { return publishHeight(tx, last, h, cursor) })
+}
+
+func publishHeight(tx kv.RwTx, last, h Header, cursor scan) error {
+	n := uint64(h.Number)
+	current, err := checkpoint(tx)
+	if err != nil {
+		return err
+	}
+	if current != last {
+		return errors.New("archive checkpoint changed")
+	}
+	active, err := readScan(tx)
+	if err != nil {
+		return err
+	}
+	if active != cursor {
+		return errors.New("archive scan changed during advancement")
+	}
+	if last.Number != 0 {
+		if _, err = checkedRecord(tx, last); err != nil {
 			return err
 		}
-		if current != last {
-			return errors.New("archive checkpoint changed")
+	}
+	// A proof reader can quarantine a version between ingestion and cleanup.
+	r, err := load(tx, n)
+	if err != nil {
+		return err
+	}
+	if r == nil || r.Header != h {
+		return errors.New("missing or conflicting archived height")
+	}
+	if inventoryErr := checkInventory(tx, r); inventoryErr != nil {
+		return inventoryErr
+	}
+	if deleteErr := tx.Delete(progress, bootstrapKey); deleteErr != nil {
+		return deleteErr
+	}
+	it, err := tx.Prefix(pending, dbutils.EncodeBlockNumber(n))
+	if err != nil {
+		return err
+	}
+	var keys [][]byte
+	for it.HasNext() {
+		key, _, nextErr := it.Next()
+		if nextErr != nil {
+			it.Close()
+			return nextErr
 		}
-		active, err := readScan(tx)
-		if err != nil {
-			return err
-		}
-		if active != cursor {
-			return errors.New("archive scan changed during advancement")
-		}
-		if last.Number != 0 {
-			if _, err = checkedRecord(tx, last); err != nil {
-				return err
-			}
-		}
-		// A proof reader can quarantine a version between ingestion and cleanup.
-		r, err := load(tx, n)
-		if err != nil {
-			return err
-		}
-		if r == nil || r.Header != h {
-			return errors.New("missing or conflicting archived height")
-		}
-		if inventoryErr := checkInventory(tx, r); inventoryErr != nil {
-			return inventoryErr
-		}
-		if deleteErr := tx.Delete(progress, bootstrapKey); deleteErr != nil {
+		keys = append(keys, bytes.Clone(key))
+	}
+	it.Close()
+	for _, key := range keys {
+		if deleteErr := tx.Delete(pending, key); deleteErr != nil {
 			return deleteErr
 		}
-		it, err := tx.Prefix(pending, dbutils.EncodeBlockNumber(n))
-		if err != nil {
-			return err
-		}
-		var keys [][]byte
-		for it.HasNext() {
-			key, _, nextErr := it.Next()
-			if nextErr != nil {
-				it.Close()
-				return nextErr
-			}
-			keys = append(keys, bytes.Clone(key))
-		}
-		it.Close()
-		for _, key := range keys {
-			if deleteErr := tx.Delete(pending, key); deleteErr != nil {
-				return deleteErr
-			}
-		}
-		data, err := json.Marshal(h)
-		if err != nil {
-			return err
-		}
-		return tx.Put(progress, []byte("finalized"), data)
-	})
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	return tx.Put(progress, []byte("finalized"), data)
 }
 
 func checkInventory(tx kv.Tx, r *record) error {

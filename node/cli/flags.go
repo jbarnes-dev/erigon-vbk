@@ -101,6 +101,14 @@ var (
 		Name:  "state.stream.disable",
 		Usage: "Disable streaming of state changes from core to RPC daemon",
 	}
+	VBKArchiveFlag = cli.StringFlag{
+		Name:  "vbk.archive",
+		Usage: "Absolute parent directory of a bootstrapped mainnet VBK archive (requires --vbk.proof.port)",
+	}
+	VBKProofPortFlag = cli.IntFlag{
+		Name:  "vbk.proof.port",
+		Usage: "Private loopback HTTP port for eth_getProof and vbk_status (requires --vbk.archive)",
+	}
 	ExperimentalBALFlag = cli.BoolFlag{
 		Name:  "experimental.bal",
 		Usage: "generate block access list",
@@ -299,6 +307,8 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 	}
 
 	cfg.StateStream = !ctx.Bool(StateStreamDisableFlag.Name)
+	cfg.VBKArchive = ctx.String(VBKArchiveFlag.Name)
+	cfg.VBKProofPort = ctx.Int(VBKProofPortFlag.Name)
 	cfg.ExperimentalBAL = ctx.Bool(ExperimentalBALFlag.Name)
 	if bodyCacheLim := ctx.String(BodyCacheLimitFlag.Name); bodyCacheLim != "" {
 		if err := cfg.Sync.BodyCacheLimit.UnmarshalText([]byte(bodyCacheLim)); err != nil {

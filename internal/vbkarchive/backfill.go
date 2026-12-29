@@ -86,7 +86,7 @@ func inventory(ctx context.Context, c *rpc.Client, h Header, pinned *Header) (ma
 
 // captureHeader verifies the account against the caller's pinned header
 // and rechecks canonicality before saving any new data.
-func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, incremental bool, successor *Header) error {
+func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, incremental bool, successor *Header, publish func(kv.RwTx) error) error {
 	n := uint64(h.Number)
 	var old *record
 	var healthy bool
@@ -115,6 +115,9 @@ func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, inc
 		return err
 	}
 	if healthy {
+		if publish != nil {
+			return errors.New("live gap already saved")
+		}
 		return nil
 	}
 	var p accounts.AccProofResult
@@ -175,7 +178,7 @@ func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, inc
 	if again != h {
 		return errors.New("header changed during capture")
 	}
-	return save(ctx, db, h, p, batch)
+	return saveAndPublish(ctx, db, h, p, batch, publish)
 }
 
 func Backfill(ctx context.Context, db kv.RwDB, url string, start, end uint64, incremental bool) error {
@@ -214,7 +217,7 @@ func runBackfill(ctx context.Context, db kv.RwDB, c *rpc.Client, start, end uint
 			}
 			successor = &finalized
 		}
-		if err := captureHeader(ctx, c, db, h, incremental, successor); err != nil {
+		if err := captureHeader(ctx, c, db, h, incremental, successor, nil); err != nil {
 			return n - start, fmt.Errorf("block %d: %w", n, err)
 		}
 		fmt.Fprintf(os.Stderr, "covered %d\n", n)

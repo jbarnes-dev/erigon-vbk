@@ -1,16 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const http = require('node:http');
 const { createHash } = require('node:crypto');
 const { createRequire } = require('node:module');
 const { resolve } = require('node:path');
 const { compileFunction } = require('node:vm');
 const fixture = require('./keeper.json');
-const [keeperDir] = process.argv.slice(2);
-// Reserve stdout for requests. Keeper logs the expected rejection.
-console.log = console.error;
-const input = require('node:readline').createInterface({ input: process.stdin });
-const replies = input[Symbol.asyncIterator]();
+const [keeperDir, hit, miss] = process.argv.slice(2);
 const keeperPath = resolve(keeperDir, 'ethInteractor.js');
 const keeperSource = require('node:fs').readFileSync(keeperPath, 'utf8');
 const requireKeeper = createRequire(keeperPath);
@@ -40,6 +37,32 @@ function loadKeeper(web3, address) {
     const exports = {};
     initialize(requireReplay, exports, web3, address, new web3.eth.Contract(abi, address));
     return exports;
+}
+
+// Use the test-owned loopback socket even on hosts configured with an HTTP proxy.
+function postProof(endpoint, payload) {
+    assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+    return new Promise((resolve, reject) => {
+        const request = http.request(endpoint, {
+            method: 'POST',
+            agent: false,
+            headers: { 'Content-Type': 'application/json' },
+        }, response => {
+            const chunks = [];
+            response.on('error', reject);
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => {
+                try {
+                    assert.equal(response.statusCode, 200);
+                    resolve(JSON.parse(Buffer.concat(chunks).toString()));
+                } catch (error) {
+                    reject(error);
+                }
+            });
+        });
+        request.on('error', reject);
+        request.end(JSON.stringify(payload));
+    });
 }
 
 async function replay(mode) {
@@ -91,9 +114,7 @@ async function replay(mode) {
                         }
                         // Keep Web3's original payload, including its selector and ID.
                         const deny = mode === 'reject-second' && proofs.length === 1;
-                        process.stdout.write(JSON.stringify(payload) + '\n');
-                        const { value } = await replies.next();
-                        const wire = JSON.parse(value);
+                        const wire = await postProof(deny ? miss : hit, payload);
                         assert.equal(wire.jsonrpc, '2.0');
                         assert.equal(wire.id, id);
                         if (deny) {
@@ -164,7 +185,4 @@ async function main() {
 main().catch((error) => {
     console.error(error);
     process.exitCode = 1;
-}).finally(() => {
-    input.close();
-    process.stdin.pause();
 });

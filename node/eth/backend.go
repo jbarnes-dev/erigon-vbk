@@ -125,6 +125,7 @@ import (
 
 // Ethereum implements the Ethereum full node service.
 type Ethereum struct {
+	vbk    *archiveService
 	config *ethconfig.Config
 
 	// DB interfaces
@@ -273,6 +274,9 @@ func New(
 	tracer *tracers.Tracer,
 	opts ...NewOption,
 ) (*Ethereum, error) {
+	if err := validateArchiveFlags(config); err != nil {
+		return nil, err
+	}
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -382,6 +386,12 @@ func New(
 	backend.chainConfig = chainConfig
 	backend.genesisBlock = genesis
 	backend.genesisHash = genesis.Hash()
+	backend.vbk, err = configureArchive(config, chainConfig, backend.genesisHash, logger)
+	if err != nil {
+		ctxCancel()
+		rawChainDB.Close()
+		return nil, err
+	}
 
 	setDefaultMinerGasLimit(config, chainConfig)
 
@@ -853,7 +863,7 @@ func New(
 
 	backend.stagedSync = stagedsync.New(config.Sync, backend.syncStages, backend.syncUnwindOrder, backend.syncPruneOrder, logger, stages.ModeApplyingBlocks)
 
-	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
+	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers, backend.vbk.slot())
 	backend.pipelineStagedSync = stagedsync.New(config.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
 	validationNotifications := shards.NewNotifications(nil)
@@ -1063,6 +1073,16 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		s.logger.Info("[witness-cache] eager witness cache enabled", "blocks", jsonrpc.WitnessCacheCapacity(httpRpcCfg.WitnessCacheBlocks), "headCapture", headCaptureMode)
 	}
 
+	if s.vbk != nil {
+		base := jsonrpc.NewBaseApi(s.rpcFilters, s.rpcDaemonStateCache, blockReader, s.engine, jsonrpc.NewBaseApiConfig(&httpRpcCfg))
+		// Native recovery must never consult the archive it is repairing.
+		newAPI := func() *jsonrpc.APIImpl {
+			return jsonrpc.NewEthAPI(base, chainKv, s.ethRpcClient, nil, nil, jsonrpc.NewEthApiConfig(&httpRpcCfg), s.logger)
+		}
+		s.vbk.proof = newAPI()
+		s.vbk.source = archiveSource{chainKv, blockReader, newAPI()}
+		s.vbk.debug = jsonrpc.NewPrivateDebugAPI(base, chainKv, s.ethRpcClient, jsonrpc.NewDebugApiConfig(&httpRpcCfg))
+	}
 	s.apiList = jsonrpc.APIList(chainKv, s.ethRpcClient, s.txPoolRpcClient, s.miningRpcClient, s.rpcFilters, s.rpcDaemonStateCache, blockReader, &httpRpcCfg, s.engine, s.logger, testingEntry, witnessCache)
 
 	if config.MCPAddress != "" {
@@ -1410,11 +1430,22 @@ func (s *Ethereum) Protocols() []p2p.Protocol {
 // Start implements node.Lifecycle, starting all internal goroutines needed by the
 // Ethereum protocol implementation.
 func (s *Ethereum) Start() error {
+	if s.vbk != nil {
+		if err := s.vbk.start(s.sentryCtx); err != nil {
+			// Node only stops lifecycles whose Start succeeded. Release the
+			// components already acquired by New and Init on this error path.
+			s.vbk = nil
+			return errors.Join(fmt.Errorf("VBK archive: %w", err), s.Stop())
+		}
+	}
 	// Sentry Provider launches all sentry-owned background goroutines:
 	// MultiClient stream loops, StatusDataProvider refresh loop,
 	// execution-P2P layer (message listener, peer tracker, publisher),
 	// and the peer-count logger. See node/components/sentry/provider.go.
 	if err := s.sentryProvider.Start(s.sentryCtx); err != nil {
+		if s.vbk != nil {
+			return errors.Join(err, s.Stop())
+		}
 		return err
 	}
 
@@ -1467,6 +1498,9 @@ func (s *Ethereum) Start() error {
 func (s *Ethereum) Stop() error {
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()
+	if s.vbk != nil {
+		s.vbk.stopReaders()
+	}
 	if s.unsubscribeEthstat != nil {
 		s.unsubscribeEthstat()
 	}
@@ -1504,6 +1538,9 @@ func (s *Ethereum) Stop() error {
 	// drain it completely before chainDB.Close rather than continue on a timer.
 	if s.execModule != nil {
 		s.execModule.Drain()
+	}
+	if s.vbk != nil {
+		s.vbk.stop()
 	}
 
 	// Wait for any in-flight read-ahead warmup goroutines that hold DB read

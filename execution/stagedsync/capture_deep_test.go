@@ -68,7 +68,7 @@ func testCaptureDeepReorg(t *testing.T, root string, child, archiveFirst bool) {
 	old, chain := relinkCaptureBlocks(fx, a), relinkCaptureBlocks(fx, b)
 	require.Equal(t, old[:fork], chain[:fork])
 	boundary := a[fork-1].NumberU64()
-	run := fx.captureStageRunner(t, dirs, a[0], boundary)
+	run := fx.captureStageRunner(t, dirs, a[0], boundary, nil)
 	apply := func(blocks []*types.Block, start int, observer *accountObserver) {
 		t.Helper()
 		end := start + batch

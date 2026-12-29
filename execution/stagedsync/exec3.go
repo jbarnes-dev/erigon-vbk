@@ -241,6 +241,11 @@ func ExecV3(ctx context.Context,
 		defer clean()
 	}
 
+	if cfg.captureSlot != nil {
+		if session := cfg.captureSlot.session.Load(); session != nil {
+			cfg.capture = session.observer
+		}
+	}
 	pe := &parallelExecutor{
 		txExecutor: txExecutor{
 			cfg:               cfg,

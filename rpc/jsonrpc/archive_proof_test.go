@@ -137,6 +137,11 @@ func TestGetProofArchive(t *testing.T) {
 		require.NoError(t, nativeErr)
 		require.Equal(t, want, got)
 	})
+	t.Run("loopback", func(t *testing.T) {
+		local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		testArchiveHTTPLoopback(t, local, ro, addr, n, f.Proof)
+	})
+
 	t.Run("wire encoding", func(t *testing.T) {
 		server := rpc.NewServer(1, false, false, false, log.New(), 0)
 		defer server.Stop()
@@ -231,4 +236,37 @@ func TestGetProofArchive(t *testing.T) {
 		require.Nil(t, p)
 		require.ErrorContains(t, lookupErr, "archived header conflict")
 	})
+}
+
+type archiveHTTPStatus struct{}
+
+func (archiveHTTPStatus) Status() string { return "ready" }
+
+func testArchiveHTTPLoopback(t *testing.T, api *APIImpl, archive kv.RoDB, address common.Address, number uint64, proof accounts.AccProofResult) {
+	t.Helper()
+	ctx := t.Context()
+	url, stop, err := startArchiveRPC(ctx, 0, api, archive, archiveHTTPStatus{}, log.New())
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	require.Regexp(t, "^http://127[.]0[.]0[.]1:[0-9]+$", url)
+	client, err := rpc.DialContext(ctx, url, log.New())
+	require.NoError(t, err)
+	defer client.Close()
+	var result accounts.AccProofResult
+	require.NoError(t, client.CallContext(ctx, &result, "eth_getProof", address, []string{"0x5"}, hexutil.EncodeUint64(number)))
+	require.Equal(t, proof.AccountProof, result.AccountProof)
+	want := proof.StorageProof[0]
+	want.Key = "0x5"
+	require.Equal(t, want, result.StorageProof[0])
+	var coded rpc.Error
+	require.ErrorAs(t, client.CallContext(ctx, &result, "eth_getProof", common.Address{42}, []string{}, hexutil.EncodeUint64(number)), &coded)
+	require.Equal(t, 4444, coded.ErrorCode())
+
+	var status string
+	require.NoError(t, client.CallContext(ctx, &status, "vbk_status"))
+	require.Equal(t, "ready", status)
+	require.ErrorAs(t, client.CallContext(ctx, nil, "eth_blockNumber"), &coded)
+	require.Equal(t, -32601, coded.ErrorCode())
+	stop()
+	require.Error(t, client.CallContext(ctx, &status, "vbk_status"))
 }

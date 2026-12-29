@@ -248,6 +248,8 @@ type Config struct {
 	StateStream bool
 
 	ExperimentalBAL bool
+	VBKArchive      string `toml:"-"`
+	VBKProofPort    int    `toml:"-"`
 
 	// Ethstats service
 	Ethstats string

@@ -89,8 +89,8 @@ type ExecuteBlockCfg struct {
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
-	// Test-only sink for provisional account proofs from applied batches.
-	capture *accountObserver
+	captureSlot       *CaptureSlot
+	capture           *accountObserver
 
 	// balSink, when set, receives the BAL derived from each executed block's
 	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
@@ -101,6 +101,12 @@ type ExecuteBlockCfg struct {
 
 	// workers keeps the idle exec workers between calls; see ShareWorkers.
 	workers *atomic.Pointer[[]*exec.WorkerContext]
+}
+
+// WithCapture connects the execution pipeline to an optional capture slot.
+func (cfg ExecuteBlockCfg) WithCapture(slot *CaptureSlot) ExecuteBlockCfg {
+	cfg.captureSlot = slot
+	return cfg
 }
 
 // SetBALSink registers a callback receiving each executed block's derived BAL.

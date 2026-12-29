@@ -132,6 +132,10 @@ func checkNeighbors(tx kv.Tx, h Header) error {
 }
 
 func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, batch map[common.Hash][]byte) error {
+	return saveAndPublish(ctx, db, h, p, batch, nil)
+}
+
+func saveAndPublish(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, batch map[common.Hash][]byte, publish func(kv.RwTx) error) error {
 	if err := checkAccount(h, &p); err != nil {
 		return err
 	}
@@ -165,7 +169,13 @@ func save(ctx context.Context, db kv.RwDB, h Header, p accounts.AccProofResult, 
 		if err != nil {
 			return err
 		}
-		return tx.Put(heights, dbutils.EncodeBlockNumber(n), data)
+		if err := tx.Put(heights, dbutils.EncodeBlockNumber(n), data); err != nil {
+			return err
+		}
+		if publish != nil {
+			return publish(tx)
+		}
+		return nil
 	})
 }
 

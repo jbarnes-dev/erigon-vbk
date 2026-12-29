@@ -3,11 +3,64 @@ package stagedsync
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/internal/vbkarchive"
 	"github.com/erigontech/erigon/rpc"
 )
+
+// CaptureSlot connects a pipeline to a capture session once its owner starts
+// the archive. The zero value leaves the pipeline detached.
+type CaptureSlot struct {
+	mu      sync.Mutex
+	session atomic.Pointer[captureSession]
+}
+
+// Start borrows db and client until Close returns. The writer has its own
+// lifetime so cancellation of execution still permits an orderly drain.
+func (s *CaptureSlot) Start(db kv.RwDB, client *rpc.Client) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.session.Load() != nil {
+		return errors.New("capture already started")
+	}
+	session, err := newCaptureSession(context.Background(), db, client)
+	if err != nil {
+		return err
+	}
+	s.session.Store(session)
+	return nil
+}
+
+// Advance publishes finalized captures outside execution.
+func (s *CaptureSlot) Advance(ctx context.Context, limit uint64) (uint64, error) {
+	session := s.session.Load()
+	if session == nil {
+		return 0, errors.New("capture is inactive")
+	}
+	return session.Advance(ctx, limit)
+}
+
+// Err reports the active writer's terminal error.
+func (s *CaptureSlot) Err() error {
+	if session := s.session.Load(); session != nil {
+		return session.writer.Err()
+	}
+	return nil
+}
+
+// Close detaches capture, cancels finality polling, and drains the writer.
+// The owner must stop execution before calling Close.
+func (s *CaptureSlot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if session := s.session.Swap(nil); session != nil {
+		return session.Close()
+	}
+	return nil
+}
 
 // captureSession borrows the archive and trusted RPC client. The owner stops
 // execution before Close and joins Close before recovery or closing either

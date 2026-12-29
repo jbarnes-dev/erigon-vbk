@@ -68,6 +68,8 @@ var DefaultFlags = []cli.Flag{
 	&utils.TLSKeyFlag,
 	&utils.TLSCACertFlag,
 	&StateStreamDisableFlag,
+	&VBKArchiveFlag,
+	&VBKProofPortFlag,
 	&ExperimentalBALFlag,
 	&SyncLoopThrottleFlag,
 	&BadBlockFlag,
