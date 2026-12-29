@@ -1,6 +1,7 @@
 package vbkarchive
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"os"
@@ -27,6 +28,7 @@ type crashTx struct {
 	kv.RwTx
 	phase     string
 	published bool
+	verified  bool
 }
 
 func (tx *crashTx) Put(table string, key, value []byte) error {
@@ -35,6 +37,12 @@ func (tx *crashTx) Put(table string, key, value []byte) error {
 	}
 	if table == heights && tx.phase == "ingest" {
 		os.Exit(crashExit)
+	}
+	if table == progress && bytes.Equal(key, bootstrapKey) {
+		if tx.phase == "cursor" {
+			os.Exit(crashExit)
+		}
+		tx.verified = true
 	}
 	if table == progress && string(key) == "finalized" {
 		if tx.phase == "cleanup" {
@@ -51,6 +59,9 @@ func (db crashDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
 		wrapped = &crashTx{RwTx: tx, phase: db.phase}
 		return f(wrapped)
 	})
+	if err == nil && wrapped.verified && db.phase == "verified" {
+		os.Exit(crashExit)
+	}
 	if err == nil && wrapped.published && db.phase == "published" {
 		os.Exit(crashExit)
 	}

@@ -160,7 +160,12 @@ func testCaptureCommittedReorg(t *testing.T) {
 
 func captureReorgBranches(t *testing.T, observer common.Address) (*resumeBALFixture, []*types.Block, []*types.Block) {
 	t.Helper()
-	const fork, end = 3, 6
+	return captureBranchesTo(t, observer, 6)
+}
+
+func captureBranchesTo(t *testing.T, observer common.Address, end int) (*resumeBALFixture, []*types.Block, []*types.Block) {
+	t.Helper()
+	const fork = 3
 	target := common.HexToAddress("0x0000000000000000000000000000000000000a11")
 	fx := newResumeBALFixtureAt(t, observer)
 	batches := make([]types.Transactions, end)

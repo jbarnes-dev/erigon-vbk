@@ -204,7 +204,7 @@ func checkpoint(tx kv.Tx) (Header, error) {
 	if err != nil {
 		return h, err
 	}
-	if h.Number < launchHeight || stored == nil || stored.Header != h {
+	if h.Number < launchHeight || h.ParentHash == (common.Hash{}) || stored == nil || stored.Header != h {
 		return h, errors.New("invalid archive checkpoint")
 	}
 	return h, nil
@@ -256,26 +256,31 @@ func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, 
 		return 0, errors.New("positive advance limit required")
 	}
 	var last Header
+	var n uint64
+	var cursor scan
 	if err := db.View(ctx, func(tx kv.Tx) error {
-		var readErr error
-		if repair {
-			scanning, err := tx.Has(progress, bootstrapKey)
-			if err != nil {
+		var err error
+		last, err = checkpoint(tx)
+		if err != nil {
+			return err
+		}
+		n = uint64(last.Number)
+		if last.Number != 0 {
+			if _, err = checkedRecord(tx, last); err != nil {
 				return err
 			}
-			if scanning {
-				return errors.New("finish archive scan before catch-up")
-			}
 		}
-		last, readErr = checkpoint(tx)
-		if repair && readErr == nil && last.Number != 0 {
-			_, readErr = checkedRecord(tx, last)
+		cursor, err = readScan(tx)
+		if err != nil {
+			return err
 		}
-		return readErr
+		if repair && cursor.Last.Number != 0 {
+			return errors.New("finish archive scan before catch-up")
+		}
+		return nil
 	}); err != nil {
-		return 0, err
+		return n, err
 	}
-	n := uint64(last.Number)
 	tip, err := finalizedHeader(ctx, client)
 	if err != nil {
 		return n, err
@@ -284,22 +289,33 @@ func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, 
 	if err != nil {
 		return n, err
 	}
+	// A fully checked path can supersede a partial scan only if it
+	// confirms both the verified cursor and its pinned finalized anchor.
+	if cursor.Last.Number != 0 {
+		if cursor.Last.Number <= last.Number || cursor.Tip.Number > tip.Number {
+			return n, errors.New("archive scan finality regressed")
+		}
+		for _, pin := range []Header{cursor.Last, cursor.Tip} {
+			offset := uint64(tip.Number - pin.Number)
+			if offset >= uint64(len(path)) || path[offset] != pin {
+				return n, errors.New("archive scan header conflict")
+			}
+		}
+	}
 	for i := len(path) - 1; i >= 0 && limit > 0; i-- {
 		h := path[i]
-		if repair && h.ParentHash == (common.Hash{}) {
-			return n, fmt.Errorf("missing parent at %d", h.Number)
-		}
-		promoteErr := promote(ctx, db, last, h)
+		promoteErr := promote(ctx, db, last, h, cursor)
 		// The path is in reverse order. Never fetch inventory beyond finality.
 		if repair && i > 0 && errors.Is(promoteErr, ErrCaptureGap) {
 			if err := captureHeader(ctx, client, db, h, false, &path[i-1]); err != nil {
 				return n, fmt.Errorf("backfill height %d: %w", h.Number, err)
 			}
-			promoteErr = promote(ctx, db, last, h)
+			promoteErr = promote(ctx, db, last, h, cursor)
 		}
 		if promoteErr != nil {
 			return n, fmt.Errorf("height %d: %w", h.Number, promoteErr)
 		}
+		cursor = scan{}
 		last, n = h, uint64(h.Number)
 		limit--
 	}
@@ -342,13 +358,16 @@ func finalityPath(ctx context.Context, client *rpc.Client, last, tip Header) ([]
 	if n == uint64(tip.Number) {
 		return nil, nil
 	}
+	if parent == (common.Hash{}) {
+		return nil, fmt.Errorf("missing parent at %d", next)
+	}
 	if n != 0 && parent != last.Hash {
 		return nil, errors.New("canonical parent conflict")
 	}
 	return path, nil
 }
 
-func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
+func promote(ctx context.Context, db kv.RwDB, last, h Header, cursor scan) error {
 	n := uint64(h.Number)
 	var queued candidate
 	var saved bool
@@ -387,6 +406,18 @@ func promote(ctx context.Context, db kv.RwDB, last, h Header) error {
 		}
 		if current != last {
 			return errors.New("archive checkpoint changed")
+		}
+		active, err := readScan(tx)
+		if err != nil {
+			return err
+		}
+		if active != cursor {
+			return errors.New("archive scan changed during advancement")
+		}
+		if last.Number != 0 {
+			if _, err = checkedRecord(tx, last); err != nil {
+				return err
+			}
 		}
 		// A proof reader can quarantine a version between ingestion and cleanup.
 		r, err := load(tx, n)

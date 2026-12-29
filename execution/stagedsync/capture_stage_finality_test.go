@@ -51,17 +51,9 @@ func testCaptureStageFinality(t *testing.T) {
 	old, chain := relinkCaptureBlocks(fx, a), relinkCaptureBlocks(fx, b)
 	require.Equal(t, old[:3], chain[:3])
 	base, fork, end := fx.genesis.NumberU64(), a[2].NumberU64(), a[5].NumberU64()
-	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
-		fx.seedAt(t, db, fromBlockStart, base)
-		// Sparse fixture: map the seeded commitment at transaction 1 to the
-		// deployment parent. Keep the genesis sentinel for reverse index lookup.
-		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-			require.NoError(t, tx.Put(kv.MaxTxNum, dbutils.EncodeBlockNumber(0), dbutils.EncodeBlockNumber(0)))
-			require.NoError(t, rawdbv3.TxNums.Append(tx, base, 1))
-			return stages.SaveStageProgress(tx, stages.Execution, base)
-		}))
-		fx.installCaptureBlocks(t, db, append([]*types.Block{fx.genesis}, a...))
-	})
+	fx.seedCaptureStage(t, dirs, a)
+	stage := fx.captureStageRunner(t, dirs, a[0], fork)
+	run := func(tip *types.Block, sink *accountObserver, unwind bool) { t.Helper(); stage(tip, sink, unwind, end) }
 	open := func(run func(kv.RwDB)) {
 		t.Helper()
 		db, err := vbkarchive.Open(ctx, path)
@@ -76,50 +68,6 @@ func testCaptureStageFinality(t *testing.T) {
 		require.Equal(t, checkpoint, status.Checkpoint)
 		require.Equal(t, pending, status.Pending)
 		require.Nil(t, status.SavedNextHash)
-	}
-	// Reopen the execution DB before every operation. Check the committed
-	// position and trie before replay can replace the state.
-	run := func(tip *types.Block, sink *accountObserver, unwind bool) {
-		t.Helper()
-		withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
-			tx, err := db.BeginTemporalRw(ctx)
-			require.NoError(t, err)
-			defer tx.Rollback()
-			doms, err := execctx.NewSharedDomains(ctx, tx, logger)
-			require.NoError(t, err)
-			defer doms.Close()
-			doms.SetInMemHistoryReads(false)
-			cfg := fx.executionConfig(t, db, dirs, a[0])
-			cfg.blockReader = freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
-			cfg.readAheader = exec.NewBlockReadAheader()
-			cfg.syncCfg.AlwaysGenerateChangesets = true
-			cfg.capture = sink
-			sync := captureStageSync(t, cfg, logger)
-			s, err := sync.StageState(stages.Execution, tx, false, false)
-			require.NoError(t, err)
-			require.Equal(t, tip.NumberU64(), s.BlockNumber)
-			pos, height, err := doms.SeekCommitment(ctx, tx)
-			require.NoError(t, err)
-			require.Equal(t, s.BlockNumber, height)
-			require.Equal(t, 1+5*(height-base), pos)
-			root, err := doms.GetCommitmentContext().Trie().RootHash()
-			require.NoError(t, err)
-			require.Equal(t, tip.Root(), common.BytesToHash(root))
-			if sink == nil {
-				return
-			}
-			if unwind {
-				require.NoError(t, sync.UnwindTo(fork, ForkChoice, tx))
-				require.NoError(t, sync.RunUnwind(doms, tx))
-				require.NoError(t, rawdb.TruncateCanonicalChain(tx, fork+1))
-				require.NoError(t, rawdbv3.TxNums.Truncate(tx, fork+1))
-			} else {
-				require.NoError(t, SpawnExecuteBlocksStage(s, sync, doms, tx, 0, ctx, cfg, logger))
-				require.Equal(t, end, s.BlockNumber)
-			}
-			require.False(t, sync.HasUnwindPoint())
-			require.NoError(t, doms.Commit(ctx, tx))
-		})
 	}
 	open(func(db kv.RwDB) {
 		session, err := newCaptureSession(ctx, db, captureClient(t, old[:2]))
@@ -213,4 +161,71 @@ func (s *stageGapRPC) StorageRangeAt(block common.Hash, index int, address commo
 	}
 	// Block five on the replacement branch stores 13 in slot zero.
 	return map[string]any{"storage": map[common.Hash]any{crypto.Keccak256Hash(make([]byte, 32)): map[string]common.Hash{"key": {}, "value": common.Hash(uint256.NewInt(13).Bytes32())}}}, nil
+}
+
+func (fx *resumeBALFixture) seedCaptureStage(t *testing.T, dirs datadir.Dirs, initial []*types.Block) {
+	t.Helper()
+	ctx := t.Context()
+	base := fx.genesis.NumberU64()
+	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
+		fx.seedAt(t, db, fromBlockStart, base)
+		// Sparse fixture: map the seeded commitment at transaction 1 to the
+		// deployment parent. Keep the genesis sentinel for reverse index lookup.
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+			require.NoError(t, tx.Put(kv.MaxTxNum, dbutils.EncodeBlockNumber(0), dbutils.EncodeBlockNumber(0)))
+			require.NoError(t, rawdbv3.TxNums.Append(tx, base, 1))
+			return stages.SaveStageProgress(tx, stages.Execution, base)
+		}))
+		fx.installCaptureBlocks(t, db, append([]*types.Block{fx.genesis}, initial...))
+	})
+}
+
+func (fx *resumeBALFixture) captureStageRunner(t *testing.T, dirs datadir.Dirs, first *types.Block, fork uint64) func(*types.Block, *accountObserver, bool, uint64) {
+	t.Helper()
+	ctx, logger := t.Context(), log.New()
+	base := fx.genesis.NumberU64()
+	// Reopen the execution DB before every operation. Check the committed
+	// position and trie before replay can replace the state.
+	return func(tip *types.Block, sink *accountObserver, unwind bool, end uint64) {
+		t.Helper()
+		withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
+			tx, err := db.BeginTemporalRw(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			doms, err := execctx.NewSharedDomains(ctx, tx, logger)
+			require.NoError(t, err)
+			defer doms.Close()
+			doms.SetInMemHistoryReads(false)
+			cfg := fx.executionConfig(t, db, dirs, first)
+			cfg.blockReader = freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+			cfg.readAheader = exec.NewBlockReadAheader()
+			cfg.syncCfg.AlwaysGenerateChangesets = true
+			cfg.capture = sink
+			sync := captureStageSync(t, cfg, logger)
+			s, err := sync.StageState(stages.Execution, tx, false, false)
+			require.NoError(t, err)
+			require.Equal(t, tip.NumberU64(), s.BlockNumber)
+			pos, height, err := doms.SeekCommitment(ctx, tx)
+			require.NoError(t, err)
+			require.Equal(t, s.BlockNumber, height)
+			require.Equal(t, 1+5*(height-base), pos)
+			root, err := doms.GetCommitmentContext().Trie().RootHash()
+			require.NoError(t, err)
+			require.Equal(t, tip.Root(), common.BytesToHash(root))
+			if sink == nil {
+				return
+			}
+			if unwind {
+				require.NoError(t, sync.UnwindTo(fork, ForkChoice, tx))
+				require.NoError(t, sync.RunUnwind(doms, tx))
+				require.NoError(t, rawdb.TruncateCanonicalChain(tx, fork+1))
+				require.NoError(t, rawdbv3.TxNums.Truncate(tx, fork+1))
+			} else {
+				require.NoError(t, SpawnExecuteBlocksStage(s, sync, doms, tx, 0, ctx, cfg, logger))
+				require.Equal(t, end, s.BlockNumber)
+			}
+			require.False(t, sync.HasUnwindPoint())
+			require.NoError(t, doms.Commit(ctx, tx))
+		})
+	}
 }

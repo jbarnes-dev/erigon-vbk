@@ -210,7 +210,7 @@ The two successful calls should report `verified` heights 18272988 and 18272990.
 - The first successful batch pins the trusted finalized header. Its parent height is `target`, so every scanned height has a finalized successor. The first scan starts at deployment (18272987) or just after the last published checkpoint.
 - Each call checks up to LIMIT new consecutive records (1–4096), with a numbered RPC header per height. It checks the full header fields stored by the archive, parent links, the delegator account path, storage version marker and root node. A readable root does not guarantee every descendant is present. A keyed proof that detects damage quarantines the version and discards partial scan progress.
 - A successful partial batch stores `verified` and the pinned header together. Resume with the same command. The source must still report the same numbered anchor even if finality has advanced. Failed batches leave the previous cursor intact. Fill missing heights with backfill and retry. Investigate header conflicts before proceeding.
-- Only when the last verified hash matches the pinned successor's parent does the transaction publish `finalized` and clear the scan. This is an archive checkpoint, independent of Erigon RPC coverage. If the tip has moved more than 4096 blocks ahead, backfill and bootstrap another span. Otherwise use `advance LIMIT` with canonical captures or saved heights. Successful advancement invalidates any partial scan.
+- Only when the last verified hash matches the pinned successor's parent does the transaction publish `finalized` and clear the scan. This is an archive checkpoint, independent of Erigon RPC coverage. If the tip has moved more than 4096 blocks ahead, backfill and bootstrap another span. Otherwise use `advance LIMIT` with canonical captures or saved heights. Successful advancement clears a partial scan only if the full path confirms its verified header and pinned finalized successor. If either conflicts, stop and investigate the source.
 
 Keep producers stopped until bootstrap completes. Even a future queued candidate blocks ordinary bootstrap. Use the explicit recovery procedure below for a nonempty queue. Do not delete records to bypass a conflict. A full deployment-to-tip scan requires millions of historical reads and has not been benchmarked.
 
@@ -540,7 +540,7 @@ Run this before restarting intake. The command opens an existing archive read-on
 
 Inspection checks the checkpoint, saved successor and scan cursor when present, including their account paths and storage root inventory. It reads only the queue endpoints and count. A successful report can show a saturated queue, competing candidates or a missing successor. It cannot establish canonicality, validate every queued payload or verify every storage path.
 
-- With a partial scan, keep intake stopped. Continue the original `bootstrap LIMIT` or `recover LIMIT` procedure against the trusted source.
+- With a partial scan, keep intake stopped. Prefer to continue the original `bootstrap LIMIT` or `recover LIMIT` procedure against the trusted source.
 - With a saved successor and no scan, retry `advance LIMIT` when the source can confirm finality within the 4096-block window. Only checkpointed heights are eligible for local lookup.
 - If advance reports a missing canonical capture, an available sibling cannot substitute for it. For a short gap see Stage 2E.26. For longer gaps use the offline recovery procedure in Stage 2E.1. Keep the original history and stop on conflicts.
 - Once caught up, run `health MAX_LAG` and compare relevant proofs using `shadow` before relying on the archive. A read error, inconsistent cursor or failed proof check requires investigation. Inspection never repairs or quarantines records.
@@ -636,3 +636,29 @@ Run from the fork root with the pilot toolchain.
 go test -count=1 -run 'Test(CatchUpHistorical|CatchUpProcessExit|LateCapture|LateUnpublishedBackfill|FinalizedBackfill)$' ./internal/vbkarchive
 go test -race -count=3 -run '^TestCaptureLateSibling$' ./execution/stagedsync
 ```
+
+## Finality, reorgs and crash recovery — offline phase
+
+### Publication and interrupted scans
+
+Before advancing, the archive checks the current checkpoint account proof, storage inventory marker and storage root. It checks that record again in the publication transaction. These are path checks. They cannot detect damage to every descendant. A saved deployment block with a missing parent cannot become the checkpoint.
+
+Keep intake stopped while recovering a partial scan. Resume the original `bootstrap` or `recover` command. The scan rechecks its pinned finalized header by number. If the head is exactly one block newer, it must name the pinned header as its parent. For larger movements the scan still relies on the trusted source's numbered lookup of the original anchor. The scan only publishes through the parent of that anchor.
+
+Standalone `advance` can still supersede a partial scan within the 4096-block window. Its validated path must include both the saved scan position and the pinned finalized header. The publication transaction also checks that no other scan started or changed since the initial read. A failure can leave a saved, unpublished successor for retry. Inspect `recovery-status` before resuming. Private session startup and `catch-up` continue to refuse active scans.
+
+### Evidence from disposable databases
+
+- `TestCaptureDeepReorg` uses legacy and v3 tries, 67 signed synthetic blocks per branch, a three-block finalized prefix and eight batches of eight competing blocks. A child exits with the final eight captures durable before execution commits, or with execution committed while the writer is blocked. The parent reopens both databases, checks execution progress, transaction position and the trie root, and replays the uncommitted batch when necessary. Pending proofs stay unpublished.
+- The parent unwinds 64 blocks to the finalized boundary and applies the replacement branch. After publishing 32 replacements and reopening, a source returning the displaced branch must fail without retiring candidates. The canonical source then finishes publication. Read-only checks verify all 67 account and slot proofs and reject all 64 displaced headers.
+- `TestRecoverProcessExit` uses the recorded launch fixtures with simulated finality. It exits before and after a scan cursor commit, then in separate runs before and after publication commits. On restart the cursor, checkpoint and pending queue must agree. A retry completes the scan, retains the queued tip for advancement and verifies the resulting proofs against the recording.
+- Additional tests cover an invalid scan height, a damaged base checkpoint during scan resume, a conflicting finalized successor, changes to either pinned header and a scan starting during advancement.
+
+Run the focused checks from the fork root.
+
+```bash
+go test -count=1 -run '^TestCapture(DeepReorg|StageFinality|LateSibling)$' ./execution/stagedsync
+go test -count=1 -run '^Test(Advance|Recover|Scan|CatchUp|Bootstrap)' ./internal/vbkarchive
+```
+
+This completes offline testing for these scenarios. The subprocess exits exercise application crashes on one host. Power loss, live consensus reorgs and continuous production operation remain untested. Keep production capture disabled, retain the existing history and measure historical backfill on disposable archives before planning a cutover.

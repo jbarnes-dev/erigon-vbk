@@ -140,14 +140,14 @@ func TestFinalityQueue(t *testing.T) {
 	root := f.Proof.StorageHash
 	t.Run("missing storage root", func(t *testing.T) {
 		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Delete(nodes, root[:]) }))
-		require.Error(t, promote(ctx, db, b, c))
+		require.Error(t, promote(ctx, db, b, c, scan{}))
 	})
 	require.NoError(t, RepairInventory(ctx, db, c, &f.Proof, f.Slots))
 	t.Run("quarantine before cleanup", func(t *testing.T) {
 		interrupted := faultDB{RwDB: db, afterView: func() {
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.Put(versions, root[:], []byte{0}) }))
 		}}
-		require.ErrorContains(t, promote(ctx, interrupted, b, c), "damaged storage version")
+		require.ErrorContains(t, promote(ctx, interrupted, b, c, scan{}), "damaged storage version")
 	})
 	require.NoError(t, RepairInventory(ctx, db, c, &f.Proof, f.Slots))
 	last, err = Advance(ctx, db, client, 10)

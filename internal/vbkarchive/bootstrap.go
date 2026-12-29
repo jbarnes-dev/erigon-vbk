@@ -34,7 +34,7 @@ func readScan(tx kv.Tx) (scan, error) {
 	if decodeErr := json.Unmarshal(data, &s); decodeErr != nil {
 		return s, decodeErr
 	}
-	if s.Last.Number < launchHeight || s.Tip.Number <= s.Last.Number+1 {
+	if s.Last.Number < launchHeight || s.Tip.Number <= s.Last.Number || s.Tip.Number-s.Last.Number < 2 {
 		return s, errors.New("invalid bootstrap cursor")
 	}
 	return s, nil
@@ -86,6 +86,9 @@ func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 		if anchor != saved.Tip || (tip.Number == anchor.Number && tip != anchor) {
 			return status, errors.New("bootstrap anchor conflict")
 		}
+		if tip.Number-anchor.Number == 1 && tip.ParentHash != anchor.Hash {
+			return status, errors.New("bootstrap finalized parent conflict")
+		}
 		last, tip = saved.Last, saved.Tip
 	}
 	status = BootstrapStatus{Target: uint64(tip.Number) - 1, Verified: uint64(last.Number), Finalized: uint64(base.Number)}
@@ -131,6 +134,11 @@ func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 		}
 		if current != base || cursor != saved {
 			return errors.New("bootstrap progress changed")
+		}
+		if base.Number != 0 && base != last {
+			if _, baseErr := checkedRecord(tx, base); baseErr != nil {
+				return baseErr
+			}
 		}
 		queued, readErr := tx.Count(pending)
 		if readErr != nil {
