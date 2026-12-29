@@ -12,6 +12,9 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
+// CaptureTarget returns the mainnet delegator tracked by this archive.
+func CaptureTarget() common.Address { return delegator }
+
 // Supports reports whether a request is in the archive's address and height range.
 func Supports(address common.Address, height uint64) bool {
 	return address == delegator && height >= launchHeight

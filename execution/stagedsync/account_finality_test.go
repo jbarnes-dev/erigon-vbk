@@ -37,23 +37,9 @@ func testCaptureReorgFinality(t *testing.T) {
 	const launch = 18272987
 	target := common.HexToAddress("0x71518580f36FeCEFfE0721F06bA4703218cD7F63")
 	fx, a, b := captureReorgBranches(t, target)
-	// Use launch heights for the synthetic chain. The fixture contracts do
-	// not read NUMBER or BLOCKHASH. Relink before execution and verification.
-	parent := fx.genesis.Header()
-	parent.Number.SetUint64(launch - 1)
-	fx.genesis = fx.genesis.WithSeal(parent)
 	execute := func(blocks []*types.Block) ([]vbkarchive.Header, []*accountCapture) {
 		t.Helper()
-		prev := fx.genesis.Hash()
-		var headers []vbkarchive.Header
-		for i, block := range blocks {
-			h := block.Header()
-			h.Number.SetUint64(launch + uint64(i))
-			h.ParentHash = prev
-			blocks[i] = block.WithSeal(h)
-			prev = blocks[i].Hash()
-			headers = append(headers, vbkarchive.Header{Number: hexutil.Uint64(h.Number.Uint64()), Hash: prev, ParentHash: h.ParentHash, StateRoot: h.Root})
-		}
+		headers := relinkCaptureBlocks(fx, blocks)
 		var got []*accountCapture
 		sink := &accountObserver{address: target, receive: func(c *accountCapture, err error) {
 			require.NoError(t, err)
@@ -163,4 +149,24 @@ func testCaptureReorgFinality(t *testing.T) {
 		}
 		require.Equal(t, uint256.NewInt(want), (*uint256.Int)(p.StorageProof[0].Value))
 	}
+}
+
+func relinkCaptureBlocks(fx *resumeBALFixture, blocks []*types.Block) []vbkarchive.Header {
+	const launch = 18272987
+	// Use launch heights for the synthetic chain. The fixture contracts do
+	// not read NUMBER or BLOCKHASH. Relink before execution and verification.
+	parent := fx.genesis.Header()
+	parent.Number.SetUint64(launch - 1)
+	fx.genesis = fx.genesis.WithSeal(parent)
+	prev := fx.genesis.Hash()
+	var headers []vbkarchive.Header
+	for i, block := range blocks {
+		h := block.Header()
+		h.Number.SetUint64(launch + uint64(i))
+		h.ParentHash = prev
+		blocks[i] = block.WithSeal(h)
+		prev = blocks[i].Hash()
+		headers = append(headers, vbkarchive.Header{Number: hexutil.Uint64(h.Number.Uint64()), Hash: prev, ParentHash: h.ParentHash, StateRoot: h.Root})
+	}
+	return headers
 }

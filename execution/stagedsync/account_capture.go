@@ -15,6 +15,7 @@ import (
 
 type accountObserver struct {
 	address common.Address
+	enabled func(uint64) bool // side-effect free, before building a provisional proof
 	ready   func(uint64) bool
 	receive func(*accountCapture, error)
 }
@@ -102,6 +103,7 @@ const captureCapacity = 16
 // block access list. Only the calculator writes this buffer. ExecV3 releases
 // it after both consumers stop and the entire batch passes validation.
 type captureBatch struct {
+	enabled func(uint64) bool
 	records []*accountCapture
 	err     error
 }
@@ -112,7 +114,7 @@ func (b *captureBatch) observer(address common.Address, config *chain.Config) *a
 		ready: func(height uint64) bool {
 			// The apply loop skips genesis and only checks receipt roots
 			// from Byzantium onward. A batch may cross that boundary.
-			if height == 0 || !config.IsByzantium(height) {
+			if height == 0 || !config.IsByzantium(height) || (b.enabled != nil && !b.enabled(height)) {
 				return false
 			}
 			if b.err == nil && len(b.records) == captureCapacity {

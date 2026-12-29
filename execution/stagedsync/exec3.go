@@ -261,7 +261,7 @@ func ExecV3(ctx context.Context,
 	// leave the observer detached, including its error path.
 	if isApplyingBlocks && cfg.capture != nil && !cfg.discardCommitment &&
 		cfg.requestReceiptBloom() && !rules.ReceiptChecksDisabled() {
-		pe.captures = new(captureBatch)
+		pe.captures = &captureBatch{enabled: cfg.capture.enabled}
 	}
 	pe.lastCommittedTxNum.Store(inputTxNum)
 	// blockNum is the next block to execute (from doms.BlockNum()), so the last

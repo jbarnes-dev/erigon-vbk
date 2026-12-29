@@ -557,3 +557,28 @@ Stage 2E.18 executes two synthetic six-block branches independently at deploymen
 Stage 2E.19 exits a child test process without running deferred cleanup at three points in a real MDBX advance. Before the ingestion transaction commits, the candidate remains queued. During checkpoint cleanup, the saved height survives but stays unpublished and both siblings remain queued. After checkpoint commit, both siblings are retired and the next height remains queued. The parent reopens the database and checks lookup visibility, replay and repeated advancement. This models abrupt process exit on the same host. It does not test power loss or a live consensus reorg.
 
 Stage 2E.20 covers offline inspection of those three states, partial recovery, empty and saturated queues, damaged records and missing database paths. Production capture and public proof routing remain disabled.
+
+## Stages 2E.21–2E.23 Private capture sessions
+
+A private staged-sync session connects the execution observer, bounded writer and caller-driven finality checks across multiple execution batches. Only tests create sessions. There is no node flag, autonomous poller or public RPC change. Keep production capture disabled and retain the original commitment history.
+
+### Ownership and shutdown
+
+- Give one session exclusive coordination of one disposable archive and a trusted mainnet finality client. Both handles belong to the caller. Startup reads local recovery status and refuses an active bootstrap or recovery cursor and a full durable queue. It does not establish chain identity or coverage. Advance checks the source when polling.
+- Set the observer on the private execution configuration. Proof generation skips heights before deployment and stops for later blocks once the writer fails or intake closes. Receipt validation, partial-block suppression and the 16-record execution batch limit still apply. An execution commit can succeed even if archival fails.
+- Call `Advance` outside execution with a deadline and a positive height limit. Concurrent calls serialize. Each poll waits for the writer to finish the prefix accepted when its flush starts. Later captures can enter the queue without extending that wait. They can also become eligible for promotion before the poll finishes. Canceling a flush waiter leaves the writer running.
+- A missing canonical capture can become available on a later poll. A writer error is terminal. A poll that fails before reaching archive advancement returns zero and an error. Use `recovery-status` to read the durable checkpoint.
+- For normal shutdown, stop and join the execution producer, call `Close`, check its error, then release the borrowed handles. Close cancels finality requests, drains accepted writes and waits for the active poll and writer. It does not run a final promotion. Close can wait on storage I/O, including another MDBX writer. Release other write transactions before joining.
+- Canceling the session's parent context is an abort. Accepted records may still be volatile. Always join Close before reopening, repairing or reusing the archive. Keep intake off during backfill and recovery. Follow the Stage 2E.1 procedure, then start a fresh session.
+
+### Verification
+
+```bash
+go test -race -count=3 -run '^TestCaptureSession' ./execution/stagedsync
+```
+
+Stage 2E.21 executes 24 synthetic blocks with three signed transactions each, in four batches over one temporal database per run. Both trie variants use the deployment address and simulated finalized headers. Three bounded polls publish 12 heights. Clean shutdown leaves 12 pending, and advancement after reopen publishes the remainder.
+
+Stage 2E.22 holds writes and finality calls independently. It checks canceled waiters, cancellation of a queued and an active poll, progress during a stalled RPC, and the flush boundary with a real MDBX write transaction held. The abort case uses a cooperative pause before entering MDBX.
+
+Stage 2E.23 fills the queue behind one in-flight write. The writer drains 17 distinct captures, then a new session advances to the gap and replays one overlapping height plus the missing suffix. A separate run injects failure on the ninth enqueue. Execution continues through block 18. Offline repair uses the clean run's verified proofs and the fixture's complete single-slot inventories. Recovery resumes across a reopen with a pinned finalized successor. A fresh session captures blocks 19–24. All three runs verify every account and slot-zero proof after read-only reopen.

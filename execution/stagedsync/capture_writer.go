@@ -14,11 +14,13 @@ import (
 // The calculator is the sole producer. Never hold mu during archive I/O.
 // Once intake stops, recover from the durable checkpoint before starting again.
 type captureWriter struct {
-	mu     sync.Mutex
-	err    error
-	closed bool
-	queue  chan *accountCapture
-	done   chan struct{}
+	mu                  sync.Mutex
+	err                 error
+	closed              bool
+	queue               chan *accountCapture
+	done                chan struct{}
+	accepted, persisted uint64
+	changed             chan struct{} // shared by flush waiters until the next notification
 }
 
 func newCaptureWriter(ctx context.Context, db kv.RwDB) *captureWriter {
@@ -33,6 +35,7 @@ func (w *captureWriter) stopLocked(err error) {
 	}
 	if !w.closed {
 		w.closed = true
+		w.notifyLocked()
 		close(w.queue)
 	}
 }
@@ -59,13 +62,25 @@ func (w *captureWriter) receive(c *accountCapture, err error) {
 	}
 	select {
 	case w.queue <- c:
+		w.accepted++
 	default:
 		w.stopLocked(fmt.Errorf("capture queue full at block %d", c.number))
 	}
 }
 
 func (w *captureWriter) run(ctx context.Context, db kv.RwDB) {
-	defer close(w.done)
+	defer func() {
+		w.mu.Lock()
+		if ctx.Err() != nil && w.err == nil {
+			w.stopLocked(ctx.Err())
+		}
+		w.mu.Unlock()
+		// On abort or write failure release buffered proofs even if a stopped
+		// observer is still referenced by an execution configuration.
+		for range w.queue {
+		}
+		close(w.done)
+	}()
 	for {
 		var err error
 		select {
@@ -77,7 +92,12 @@ func (w *captureWriter) run(ctx context.Context, db kv.RwDB) {
 			}
 			h := vbkarchive.Header{Number: hexutil.Uint64(c.number), Hash: c.hash, ParentHash: c.parent, StateRoot: c.root}
 			err = vbkarchive.Enqueue(ctx, db, h, c.proof, c.words)
-			if err != nil {
+			if err == nil {
+				w.mu.Lock()
+				w.persisted++
+				w.notifyLocked()
+				w.mu.Unlock()
+			} else {
 				err = fmt.Errorf("enqueue block %d: %w", c.number, err)
 			}
 		}
@@ -88,6 +108,47 @@ func (w *captureWriter) run(ctx context.Context, db kv.RwDB) {
 			return
 		}
 	}
+}
+
+func (w *captureWriter) notifyLocked() {
+	if w.changed != nil {
+		close(w.changed)
+		w.changed = nil
+	}
+}
+
+// Flush waits for the accepted prefix at entry. Later captures cannot
+// extend the wait. Canceling a waiter does not cancel archive writes.
+func (w *captureWriter) Flush(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	through := w.accepted
+	for w.persisted < through && w.err == nil {
+		if w.changed == nil {
+			w.changed = make(chan struct{})
+		}
+		changed := w.changed
+		w.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		case <-w.done:
+		}
+		w.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return w.err
+}
+
+func (w *captureWriter) active() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.closed
 }
 
 func (w *captureWriter) Err() error {
