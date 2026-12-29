@@ -498,3 +498,23 @@ Both trie variants use a recording observer and a synthetic block source with ac
 Inside the rejected transaction, Senders moves from 6 to 5. The sync loop skips the Execution unwind callback because committed execution is still at 3. After rollback, a fresh MDBX open must show Senders at 6, Execution at 3, commitment transaction 7 and slot zero equal to 3. The steady-state retry with the corrected header delivers proofs 4–6. The final reopen checks slot zero equal to 6 alongside the saved progress and commitment.
 
 This exercises unwind dispatch and rollback with a two-stage pipeline. Rewinding already committed execution state to an earlier fork point requires a separate reorg test.
+
+## Stage 2E.17 Replacing a committed branch
+
+```bash
+go test -race -count=3 -run '^TestCaptureCommittedReorg$' ./execution/stagedsync
+```
+
+Both trie variants execute six synthetic Amsterdam blocks with signed transactions, block access lists and per-block changesets. The competing branch shares blocks 1–3. A transfer in block 4 sends two units instead of one, changing the watched slot and state roots through block 6.
+
+The test commits the original branch, reopens MDBX and requests a fork-choice unwind through `Sync.RunUnwind`. Both Execution and Senders move from 6 to 3. The fixture removes the obsolete canonical hashes and transaction-number index entries in that transaction, leaving the old blocks available by hash. A fresh open checks the fork state before the fixture installs the replacement suffix.
+
+| Reopened state | Execution | Last execution task | Slot zero |
+| --- | ---: | ---: | ---: |
+| Original tip | 6 | 31 | 13 |
+| Common ancestor | 3 | 16 | 10 |
+| Replacement tip | 6 | 31 | 14 |
+
+Each reopen checks the saved trie root against the expected header. Unwind must emit no captures. Replay must deliver exactly the replacement proofs for heights 4–6, with the expected parents, hashes, roots and slot values 12, 13 and 14.
+
+The fixture supplies canonical blocks and sender metadata directly. This covers execution and provisional capture with a recording observer. It does not run a live consensus client or publish either branch to the finalized proof archive.
