@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -21,18 +22,18 @@ func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
-	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for health, lookup or shadow")
+	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for health, lookup, recovery-status or shadow")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
 	}
-	if flag.Arg(0) == "lookup" || flag.Arg(0) == "health" || flag.Arg(0) == "shadow" {
+	if flag.Arg(0) == "recovery-status" || flag.Arg(0) == "lookup" || flag.Arg(0) == "health" || flag.Arg(0) == "shadow" {
 		if *timeout <= 0 {
 			return errors.New("expected positive monitor timeout")
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		return monitor(checkCtx, *path, *url, flag.Args())
+		return monitor(checkCtx, *path, *url, flag.Args(), os.Stdout)
 	}
 	db, err := vbkarchive.Open(ctx, *path)
 	if err != nil {
@@ -97,7 +98,7 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, health, lookup, shadow, bootstrap, recover, advance, backfill or proof")
+		return errors.New("expected stats, recovery-status, health, lookup, shadow, bootstrap, recover, advance, backfill or proof")
 	}
 }
 
@@ -111,7 +112,22 @@ func parseKeys(args []string) ([]common.Hash, error) {
 	return keys, nil
 }
 
-func monitor(ctx context.Context, path, url string, args []string) error {
+func monitor(ctx context.Context, path, url string, args []string, output io.Writer) error {
+	if len(args) > 0 && args[0] == "recovery-status" {
+		if len(args) != 1 {
+			return errors.New("recovery-status takes no arguments")
+		}
+		db, err := vbkarchive.OpenReadOnly(ctx, path)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		status, err := vbkarchive.InspectRecovery(ctx, db)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(status)
+	}
 	if len(args) < 2 || (args[0] == "health" && len(args) != 2) || (args[0] == "shadow" && len(args) < 3) {
 		return errors.New("expected health MAX_LAG, lookup HEIGHT [0xWORD ...] or shadow FIRST LAST [0xWORD ...]")
 	}
@@ -149,14 +165,14 @@ func monitor(ctx context.Context, path, url string, args []string) error {
 			source = "archive"
 		}
 		fmt.Fprintln(os.Stderr, "proof source", source)
-		return json.NewEncoder(os.Stdout).Encode(proof)
+		return json.NewEncoder(output).Encode(proof)
 	}
 	if args[0] == "health" {
 		status, healthErr := vbkarchive.Health(ctx, db, client, n)
 		if healthErr != nil {
 			return healthErr
 		}
-		return json.NewEncoder(os.Stdout).Encode(status)
+		return json.NewEncoder(output).Encode(status)
 	}
 	end, err := strconv.ParseUint(args[2], 10, 64)
 	if err != nil {
@@ -169,7 +185,7 @@ func monitor(ctx context.Context, path, url string, args []string) error {
 	if compareErr := vbkarchive.Shadow(ctx, db, client, n, end, keys); compareErr != nil {
 		return compareErr
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]uint64{"first": n, "last": end, "accounts": end - n + 1, "slots": (end - n + 1) * uint64(len(keys))})
+	return json.NewEncoder(output).Encode(map[string]uint64{"first": n, "last": end, "accounts": end - n + 1, "slots": (end - n + 1) * uint64(len(keys))})
 }
 
 func main() {

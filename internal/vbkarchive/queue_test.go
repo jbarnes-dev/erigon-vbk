@@ -37,6 +37,12 @@ func TestPendingCapacity(t *testing.T) {
 		}
 		return nil
 	}))
+	snapshot, err := InspectRecovery(ctx, db)
+	require.NoError(t, err)
+	require.True(t, snapshot.PendingFull)
+	require.Equal(t, uint64(maxPending), snapshot.Pending)
+	require.Equal(t, uint64(launchHeight), snapshot.FirstPending)
+	require.Equal(t, snapshot.FirstPending, snapshot.LastPending)
 	require.NoError(t, Enqueue(ctx, db, fork, &f.Proof, nil))
 	require.ErrorContains(t, Enqueue(ctx, db, fork, &f.Proof, f.Slots), "conflicting capture")
 	require.ErrorIs(t, Enqueue(ctx, db, a, &f.Proof, f.Slots), ErrPendingFull)

@@ -518,3 +518,42 @@ The test commits the original branch, reopens MDBX and requests a fork-choice un
 Each reopen checks the saved trie root against the expected header. Unwind must emit no captures. Replay must deliver exactly the replacement proofs for heights 4–6, with the expected parents, hashes, roots and slot values 12, 13 and 14.
 
 The fixture supplies canonical blocks and sender metadata directly. This covers execution and provisional capture with a recording observer. It does not run a live consensus client or publish either branch to the finalized proof archive.
+
+## Stages 2E.18–2E.20 Archive recovery after a fork or process exit
+
+### Inspect the local archive
+
+Run this before restarting intake. The command opens an existing archive read-only, uses one MDBX snapshot and makes no RPC requests. The default timeout is two minutes.
+
+```bash
+"$bin" -db "$dir" -timeout 30s recovery-status
+```
+
+| JSON field | Meaning |
+| --- | --- |
+| `checkpoint` | Last published height. Zero means no checkpoint has been published. |
+| `nextHeight` | First unpublished height, starting at 18272987. |
+| `savedNextHash` | Optional hash of a locally saved record at that height. Ordinary backfill and an interrupted advance can both leave this record. |
+| `pending`, `pendingFull` | Candidate count, including competing hashes, and whether the admission limit has been reached. |
+| `firstPending`, `lastPending` | Lowest and highest queued heights. Omitted for an empty queue. The range can contain gaps. |
+| `scan` | Present during a partial bootstrap or recovery scan. Reports the pinned target, verified height and published height. |
+
+Inspection checks the checkpoint, saved successor and scan cursor when present, including their account paths and storage root inventory. It reads only the queue endpoints and count. A successful report can show a saturated queue, competing candidates or a missing successor. It cannot establish canonicality, validate every queued payload or verify every storage path.
+
+- With a partial scan, keep intake stopped. Continue the original `bootstrap LIMIT` or `recover LIMIT` procedure against the trusted source.
+- With a saved successor and no scan, retry `advance LIMIT` when the source can confirm finality within the 4096-block window. Only checkpointed heights are eligible for local lookup.
+- If advance reports a missing canonical capture, an available sibling cannot substitute for it. Use the offline recovery procedure in Stage 2E.1. Keep the original history and stop on conflicts.
+- Once caught up, run `health MAX_LAG` and compare relevant proofs using `shadow` before relying on the archive. A read error, inconsistent cursor or failed proof check requires investigation. Inspection never repairs or quarantines records.
+
+### Recovery tests
+
+```bash
+go test -race -count=3 -run '^TestCapture(ReorgFinality|CommittedReorg)$' ./execution/stagedsync
+go test -race -count=3 -run '^Test(AdvanceProcessExit|InspectRecovery.*|PendingCapacity|RecoveryStatusCommand)$' ./internal/vbkarchive ./cmd/vbk-archive
+```
+
+Stage 2E.18 executes two synthetic six-block branches independently at deployment heights, with three shared blocks and different state roots for the last three. The asynchronous writer queues both sets of candidates while withholding replacement block 5. A simulated finalized source selects the replacement branch. Promotion stops after block 4, preserves both candidates for block 6 and resumes after the missing capture arrives. Read-only reopen verifies all six account and slot-zero proofs and rejects every displaced header. Stage 2E.17 separately tests the committed execution rewind.
+
+Stage 2E.19 exits a child test process without running deferred cleanup at three points in a real MDBX advance. Before the ingestion transaction commits, the candidate remains queued. During checkpoint cleanup, the saved height survives but stays unpublished and both siblings remain queued. After checkpoint commit, both siblings are retired and the next height remains queued. The parent reopens the database and checks lookup visibility, replay and repeated advancement. This models abrupt process exit on the same host. It does not test power loss or a live consensus reorg.
+
+Stage 2E.20 covers offline inspection of those three states, partial recovery, empty and saturated queues, damaged records and missing database paths. Production capture and public proof routing remain disabled.

@@ -533,7 +533,8 @@ func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, poin
 	}
 	var src blockSource = &singleBlockSource{block: block, num: 1, parent: fx.genesis.Header(), bal: block.BlockAccessList()}
 	if len(blocks) > 1 {
-		headers := map[uint64]*types.Header{0: fx.genesis.Header()}
+		rng.blockNum = block.NumberU64()
+		headers := map[uint64]*types.Header{fx.genesis.NumberU64(): fx.genesis.Header()}
 		for _, b := range blocks {
 			headers[b.NumberU64()] = b.Header()
 		}

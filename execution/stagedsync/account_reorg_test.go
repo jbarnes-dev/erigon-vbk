@@ -45,26 +45,7 @@ func testCaptureCommittedReorg(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
 	observer := common.HexToAddress("0x0000000000000000000000000000000000000b22")
-	target := common.HexToAddress("0x0000000000000000000000000000000000000a11")
-	fx := newResumeBALFixtureAt(t, observer)
-	batches := make([]types.Transactions, end)
-	for i := range batches {
-		batches[i] = fx.resumeTransactions(t, observer, target, uint64(3*i))
-	}
-	original := fx.assembleResumeChain(t, fx.block.Coinbase(), batches...)
-	// Replace block 4's one-unit transfer with a two-unit transfer.
-	// The same calls in blocks 5 and 6 now observe a different balance.
-	transfer := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 3*fork + 1, To: &target, Value: *uint256.NewInt(2), GasLimit: 21000}, GasPrice: *uint256.NewInt(1_000_000_000)}
-	signed, err := types.SignTx(transfer, *types.LatestSignerForChainID(fx.config.ChainID), senderIsCoinbaseKey.key)
-	require.NoError(t, err)
-	batches[fork] = slices.Clone(batches[fork])
-	batches[fork][1] = signed
-	replacement := fx.assembleResumeChain(t, fx.block.Coinbase(), batches...)
-	require.Equal(t, original[fork-1].Hash(), replacement[fork-1].Hash())
-	for i := fork; i < end; i++ {
-		require.NotEqual(t, original[i].Root(), replacement[i].Root())
-		require.NotEqual(t, original[i].Hash(), replacement[i].Hash())
-	}
+	fx, original, replacement := captureReorgBranches(t, observer)
 	// Genesis takes two tasks. Each later block has three transactions
 	// plus its start and end tasks on either branch.
 	lastTx := func(n uint64) uint64 { return 1 + 5*n }
@@ -194,4 +175,30 @@ func testCaptureCommittedReorg(t *testing.T) {
 	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) { install(db, replacement[fork:]) })
 	run(original[fork-1], 10, replacement[fork:], false)
 	run(replacement[end-1], 14, nil, false)
+}
+
+func captureReorgBranches(t *testing.T, observer common.Address) (*resumeBALFixture, []*types.Block, []*types.Block) {
+	t.Helper()
+	const fork, end = 3, 6
+	target := common.HexToAddress("0x0000000000000000000000000000000000000a11")
+	fx := newResumeBALFixtureAt(t, observer)
+	batches := make([]types.Transactions, end)
+	for i := range batches {
+		batches[i] = fx.resumeTransactions(t, observer, target, uint64(3*i))
+	}
+	original := fx.assembleResumeChain(t, fx.block.Coinbase(), batches...)
+	// Replace block 4's one-unit transfer with a two-unit transfer.
+	// The same calls in blocks 5 and 6 now observe a different balance.
+	transfer := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 3*fork + 1, To: &target, Value: *uint256.NewInt(2), GasLimit: 21000}, GasPrice: *uint256.NewInt(1_000_000_000)}
+	signed, err := types.SignTx(transfer, *types.LatestSignerForChainID(fx.config.ChainID), senderIsCoinbaseKey.key)
+	require.NoError(t, err)
+	batches[fork] = slices.Clone(batches[fork])
+	batches[fork][1] = signed
+	replacement := fx.assembleResumeChain(t, fx.block.Coinbase(), batches...)
+	require.Equal(t, original[fork-1].Hash(), replacement[fork-1].Hash())
+	for i := fork; i < end; i++ {
+		require.NotEqual(t, original[i].Root(), replacement[i].Root())
+		require.NotEqual(t, original[i].Hash(), replacement[i].Hash())
+	}
+	return fx, original, replacement
 }
