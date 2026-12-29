@@ -194,6 +194,11 @@ func allocAccount(ga types.GenesisAccount) accounts.Account {
 // checkpoints the commitment where execution resumes.
 func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumePoint) {
 	t.Helper()
+	fx.seedAt(t, db, point, 0)
+}
+
+func (fx *resumeBALFixture) seedAt(t *testing.T, db kv.TemporalRwDB, point resumePoint, parent uint64) {
+	t.Helper()
 	ctx := context.Background()
 	err := db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 		domains, err := execctx.NewSharedDomains(ctx, tx, log.New(), execctx.WithParaTrieDB(db))
@@ -201,7 +206,7 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			return err
 		}
 		defer domains.Close()
-		commitBlock, commitTxNum := uint64(0), resumeBALGenesisTxNum
+		commitBlock, commitTxNum := parent, resumeBALGenesisTxNum
 		if point != fromBlockStart {
 			commitBlock, commitTxNum = 1, resumeBALBlockStartTxNum+uint64(point)
 		}

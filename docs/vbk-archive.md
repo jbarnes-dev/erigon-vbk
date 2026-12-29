@@ -542,7 +542,7 @@ Inspection checks the checkpoint, saved successor and scan cursor when present, 
 
 - With a partial scan, keep intake stopped. Continue the original `bootstrap LIMIT` or `recover LIMIT` procedure against the trusted source.
 - With a saved successor and no scan, retry `advance LIMIT` when the source can confirm finality within the 4096-block window. Only checkpointed heights are eligible for local lookup.
-- If advance reports a missing canonical capture, an available sibling cannot substitute for it. Use the offline recovery procedure in Stage 2E.1. Keep the original history and stop on conflicts.
+- If advance reports a missing canonical capture, an available sibling cannot substitute for it. For a short gap see Stage 2E.26. For longer gaps use the offline recovery procedure in Stage 2E.1. Keep the original history and stop on conflicts.
 - Once caught up, run `health MAX_LAG` and compare relevant proofs using `shadow` before relying on the archive. A read error, inconsistent cursor or failed proof check requires investigation. Inspection never repairs or quarantines records.
 
 ### Recovery tests
@@ -582,3 +582,32 @@ Stage 2E.21 executes 24 synthetic blocks with three signed transactions each, in
 Stage 2E.22 holds writes and finality calls independently. It checks canceled waiters, cancellation of a queued and an active poll, progress during a stalled RPC, and the flush boundary with a real MDBX write transaction held. The abort case uses a cooperative pause before entering MDBX.
 
 Stage 2E.23 fills the queue behind one in-flight write. The writer drains 17 distinct captures, then a new session advances to the gap and replays one overlapping height plus the missing suffix. A separate run injects failure on the ninth enqueue. Execution continues through block 18. Offline repair uses the clean run's verified proofs and the fixture's complete single-slot inventories. Recovery resumes across a reopen with a pinned finalized successor. A fresh session captures blocks 19–24. All three runs verify every account and slot-zero proof after read-only reopen.
+
+## Stages 2E.24–2E.25 Session restart during a reorg
+
+`TestCaptureStageFinality` runs the Execution stage with a private session on both legacy and v3 tries. It uses separate disposable execution and archive databases, signed synthetic blocks at deployment heights and a sparse transaction index. The session publishes two of six blocks, closes and reopens with four candidates still pending. Execution unwinds to block three, commits and reopens before applying a competing suffix.
+
+The test withholds the replacement block five callback before queue admission. The live poll must stop at four with three pending records, including the displaced block five. The test then closes the session and uses the offline command's recovery path. Its in-process RPC server replays the withheld execution proof and supplies the expected slot value from the fixture. The test verifies the successor hash and inventory request, reopens after one repaired height and publishes the queued tip. Read-only checks verify all six account and storage proofs and reject the displaced headers. This covers database reopen and simulated finality. Production capture stays disabled.
+
+## Stage 2E.26 Bounded offline catch-up
+
+Use a disposable archive with a trusted mainnet Erigon endpoint and retained history. Stop intake, join the writer and close the session before using this command. The CLI opens MDBX exclusively. Close other archive handles, including monitoring readers, before running it. Keep production commitment history intact.
+
+```bash
+"$bin" -db "$dir" recovery-status
+"$bin" -db "$dir" -rpc "$rpc" -timeout 2m catch-up 8
+"$bin" -db "$dir" recovery-status
+"$bin" -db "$dir" -rpc "$rpc" health 1
+```
+
+- The limit counts **all** heights published, from 1 to 4096. The command first checks the checkpoint and the entire path to finality. Even a limit of one can require 4096 header lookups plus anchor checks. For longer gaps use the Stage 2E.1 backfill and recovery procedure. Finish any existing bootstrap or recovery scan first.
+- Saved records and matching queued candidates take priority. Only a missing canonical capture triggers `eth_getProof`. When the storage root is new, the command requests a complete inventory via `debug_storageRangeAt` at index zero of the pinned finalized successor. It checks the reconstructed storage root and rechecks the requested header before saving. The incremental trace option has no effect here.
+- A queued or saved finalized tip can publish immediately. A missing tip returns a gap error until its successor finalizes. Recheck local status and retry later. An invalid candidate, damaged checkpoint, conflicting header or proof mismatch requires investigation. Catch-up never replaces an invalid candidate with RPC data.
+- Each completed height persists independently. A timeout or other failure may leave a published prefix or a saved successor awaiting promotion. Inspect status before retrying. The default timeout is two minutes. Success reports the checkpoint reached within the limit. Check health separately before resuming a session. Ordinary `advance` and session polling still stop on missing captures.
+
+Run the regression tests from the fork root.
+
+```bash
+go test -count=1 -run '^TestCaptureStageFinality$' ./execution/stagedsync
+go test -count=1 -run 'Test(CatchUp|FinalizedBackfill)' ./internal/vbkarchive ./cmd/vbk-archive
+```

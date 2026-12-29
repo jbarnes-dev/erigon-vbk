@@ -211,13 +211,39 @@ func finalizedHeader(ctx context.Context, client *rpc.Client) (Header, error) {
 // Advance polls trusted mainnet RPC once and processes at most limit consecutive
 // heights. The return value is the last durable checkpoint, or zero before launch.
 func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (uint64, error) {
+	return advance(ctx, db, client, limit, false)
+}
+
+// CatchUp is an offline operation with exclusive archive ownership. It
+// backfills missing candidates only when a finalized successor is available.
+// Invalid candidates and damaged records remain errors.
+func CatchUp(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (uint64, error) {
+	if limit == 0 || limit > 4096 {
+		return 0, errors.New("catch-up limit must be 1 to 4096")
+	}
+	return advance(ctx, db, client, limit, true)
+}
+
+func advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, repair bool) (uint64, error) {
 	if limit == 0 {
 		return 0, errors.New("positive advance limit required")
 	}
 	var last Header
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		var readErr error
+		if repair {
+			scanning, err := tx.Has(progress, bootstrapKey)
+			if err != nil {
+				return err
+			}
+			if scanning {
+				return errors.New("finish archive scan before catch-up")
+			}
+		}
 		last, readErr = checkpoint(tx)
+		if repair && readErr == nil && last.Number != 0 {
+			_, readErr = checkedRecord(tx, last)
+		}
 		return readErr
 	}); err != nil {
 		return 0, err
@@ -233,7 +259,18 @@ func Advance(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) 
 	}
 	for i := len(path) - 1; i >= 0 && limit > 0; i-- {
 		h := path[i]
-		if promoteErr := promote(ctx, db, last, h); promoteErr != nil {
+		if repair && h.ParentHash == (common.Hash{}) {
+			return n, fmt.Errorf("missing parent at %d", h.Number)
+		}
+		promoteErr := promote(ctx, db, last, h)
+		// The path is in reverse order. Never fetch inventory beyond finality.
+		if repair && i > 0 && errors.Is(promoteErr, ErrCaptureGap) {
+			if err := captureHeader(ctx, client, db, h, false, &path[i-1]); err != nil {
+				return n, fmt.Errorf("backfill height %d: %w", h.Number, err)
+			}
+			promoteErr = promote(ctx, db, last, h)
+		}
+		if promoteErr != nil {
 			return n, fmt.Errorf("height %d: %w", h.Number, promoteErr)
 		}
 		last, n = h, uint64(h.Number)

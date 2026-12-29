@@ -22,10 +22,13 @@ func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
-	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for health, lookup, recovery-status or shadow")
+	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for catch-up, health, lookup, recovery-status or shadow")
 	flag.Parse()
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | proof HEIGHT [0xWORD ...]")
+	}
+	if flag.Arg(0) == "catch-up" {
+		return catchUp(ctx, *path, *url, flag.Args()[1:], *timeout, os.Stderr)
 	}
 	if flag.Arg(0) == "recovery-status" || flag.Arg(0) == "lookup" || flag.Arg(0) == "health" || flag.Arg(0) == "shadow" {
 		if *timeout <= 0 {
@@ -98,8 +101,36 @@ func run(ctx context.Context) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(p)
 	default:
-		return errors.New("expected stats, recovery-status, health, lookup, shadow, bootstrap, recover, advance, backfill or proof")
+		return errors.New("expected stats, recovery-status, health, lookup, shadow, bootstrap, recover, catch-up, advance, backfill or proof")
 	}
+}
+
+func catchUp(ctx context.Context, path, url string, args []string, timeout time.Duration, output io.Writer) error {
+	if len(args) != 1 || timeout <= 0 {
+		return errors.New("expected catch-up LIMIT and positive timeout")
+	}
+	limit, err := strconv.ParseUint(args[0], 10, 64)
+	if err != nil || limit == 0 || limit > 4096 {
+		return errors.New("catch-up limit must be 1 to 4096")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client, err := rpc.DialHTTP(url, log.New())
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	db, err := vbkarchive.OpenExclusive(ctx, path)
+	if err != nil {
+		return fmt.Errorf("open archive exclusively: %w", err)
+	}
+	defer db.Close()
+	last, err := vbkarchive.CatchUp(ctx, db, client, limit)
+	if err != nil {
+		return fmt.Errorf("catch-up stopped, check recovery-status: %w", err)
+	}
+	_, err = fmt.Fprintf(output, "archive checkpoint %d\n", last)
+	return err
 }
 
 func parseKeys(args []string) ([]common.Hash, error) {

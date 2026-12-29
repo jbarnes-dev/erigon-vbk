@@ -54,11 +54,14 @@ func getHeader(ctx context.Context, c *rpc.Client, n uint64) (Header, error) {
 	return h, nil
 }
 
-func inventory(ctx context.Context, c *rpc.Client, h Header) (map[common.Hash]common.Hash, error) {
+func inventory(ctx context.Context, c *rpc.Client, h Header, pinned *Header) (map[common.Hash]common.Hash, error) {
 	// Index zero in the successor gives the state before its first user transaction.
 	next, err := getHeader(ctx, c, uint64(h.Number)+1)
 	if err != nil {
 		return nil, err
+	}
+	if pinned != nil && next != *pinned {
+		return nil, errors.New("finalized successor changed")
 	}
 	if next.ParentHash != h.Hash {
 		return nil, errors.New("successor parent mismatch")
@@ -86,6 +89,13 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 	if headerErr != nil {
 		return headerErr
 	}
+	return captureHeader(ctx, c, db, h, incremental, nil)
+}
+
+// captureHeader verifies the account against the caller's pinned header
+// and rechecks canonicality before saving any new data.
+func captureHeader(ctx context.Context, c *rpc.Client, db kv.RwDB, h Header, incremental bool, successor *Header) error {
+	n := uint64(h.Number)
 	var old *record
 	var healthy bool
 	if err := db.View(ctx, func(tx kv.Tx) error {
@@ -157,7 +167,7 @@ func capture(ctx context.Context, c *rpc.Client, db kv.RwDB, n uint64, increment
 	}
 	if !known && batch == nil {
 		fmt.Fprintf(os.Stderr, "inventory %d\n", n)
-		slots, err := inventory(ctx, c, h)
+		slots, err := inventory(ctx, c, h, successor)
 		if err != nil {
 			return err
 		}

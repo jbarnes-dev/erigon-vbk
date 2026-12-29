@@ -169,9 +169,10 @@ func TestFinalizedBackfill(t *testing.T) {
 	key := common.HexToHash("0x05")
 	one := common.HexToHash("0x01")
 	h := Header{
-		Number:    18272987,
-		Hash:      one,
-		StateRoot: common.HexToHash("0xb549ffbc6981571d0606883729c62299d488304ee691267694069846f57c323f"),
+		Number:     18272987,
+		Hash:       one,
+		ParentHash: common.Hash{9},
+		StateRoot:  common.HexToHash("0xb549ffbc6981571d0606883729c62299d488304ee691267694069846f57c323f"),
 	}
 	next := Header{Number: h.Number + 1, Hash: key, ParentHash: h.Hash, StateRoot: h.StateRoot}
 	p := accounts.AccProofResult{
@@ -182,6 +183,8 @@ func TestFinalizedBackfill(t *testing.T) {
 		StorageHash:  common.HexToHash("0x8a05f1ef824e671c83a73bb7cbf2577bdba80b294217a16e33ae70035f5590ac"),
 		AccountProof: []hexutil.Bytes{hexutil.FromHex("0xf86aa12061fe1c0f84651290fd04e3a9129fcd1b537c36295b66b576b50bfb0f833d8993b846f8440180a08a05f1ef824e671c83a73bb7cbf2577bdba80b294217a16e33ae70035f5590aca04e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")},
 	}
+	var drift string
+	var proofRead bool
 	tagged := next
 	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -204,14 +207,35 @@ func TestFinalizedBackfill(t *testing.T) {
 			}
 			if string(req.Params[0]) == `"0x116d2db"` {
 				result = h
+				if proofRead && drift == "header" {
+					changed := h
+					changed.Hash[0] ^= 1
+					result = changed
+				}
+			} else if proofRead && drift == "successor" {
+				changed := next
+				changed.Hash[0] ^= 1
+				result = changed
 			}
 		case "eth_getProof":
+			proofRead = true
 			result = p
+			if drift == "proof" {
+				bad := p
+				bad.Nonce++
+				result = bad
+			}
 		case "debug_storageRangeAt":
+			if drift == "successor" || drift == "proof" {
+				t.Error("unexpected inventory request")
+			}
 			if string(req.Params[0]) != `"`+next.Hash.Hex()+`"` || string(req.Params[1]) != "0" {
 				t.Error("wrong storage anchor")
 			}
 			result = storagePage{Storage: map[common.Hash]entry{crypto.Keccak256Hash(key[:]): {Key: &key, Value: one}}}
+			if drift == "inventory" {
+				result = storagePage{Storage: map[common.Hash]entry{}}
+			}
 		default:
 			t.Errorf("unexpected method %s", req.Method)
 		}
@@ -221,6 +245,18 @@ func TestFinalizedBackfill(t *testing.T) {
 		}
 	}))
 	n := uint64(h.Number)
+	for _, tc := range []struct{ mode, reason string }{{"successor", "finalized successor changed"}, {"header", "header changed during capture"}, {"proof", "backfill height"}, {"inventory", "backfill height"}} {
+		drift, proofRead = tc.mode, false
+		last, err := CatchUp(ctx, db, c, 1)
+		require.ErrorContains(t, err, tc.reason)
+		require.True(t, proofRead)
+		require.Zero(t, last)
+		status, err := InspectRecovery(ctx, db)
+		require.NoError(t, err)
+		require.Zero(t, status.Checkpoint)
+		require.Nil(t, status.SavedNextHash)
+	}
+	drift, proofRead = "", false
 	require.Error(t, backfill(ctx, db, c, n, n+1, false))
 	tagged.Hash = common.Hash{}
 	require.ErrorContains(t, backfill(ctx, db, c, n, n, false), "unavailable finalized header")

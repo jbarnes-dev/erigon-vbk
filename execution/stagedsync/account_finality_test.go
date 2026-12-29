@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/vbkarchive"
+	"github.com/erigontech/erigon/rpc"
 )
 
 func TestCaptureReorgFinality(t *testing.T) {
@@ -126,12 +127,19 @@ func testCaptureReorgFinality(t *testing.T) {
 		}
 		pending(db)
 	})
+	checkCaptureReorgProofs(t, path, client, old, chain)
+}
+
+func checkCaptureReorgProofs(t *testing.T, path string, client *rpc.Client, old, chain []vbkarchive.Header) {
+	t.Helper()
+	ctx := t.Context()
+	target := vbkarchive.CaptureTarget()
 	db, err := vbkarchive.OpenReadOnly(ctx, path)
 	require.NoError(t, err)
 	defer db.Close()
 	status, err := vbkarchive.Health(ctx, db, client, 0)
 	require.NoError(t, err)
-	require.Equal(t, uint64(launch+5), status.Checkpoint)
+	require.Equal(t, uint64(chain[len(chain)-1].Number), status.Checkpoint)
 	require.Zero(t, status.Pending)
 	for i, h := range chain {
 		p, err := vbkarchive.Lookup(ctx, db, target, h, []common.Hash{{}})

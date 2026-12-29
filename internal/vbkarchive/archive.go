@@ -51,6 +51,11 @@ func Open(ctx context.Context, path string) (kv.RwDB, error) {
 	return archiveOptions(path).Open(ctx)
 }
 
+// OpenExclusive refuses other processes during offline archive maintenance.
+func OpenExclusive(ctx context.Context, path string) (kv.RwDB, error) {
+	return archiveOptions(path).Exclusive(true).Open(ctx)
+}
+
 func OpenReadOnly(ctx context.Context, path string) (kv.RoDB, error) {
 	return archiveOptions(path).Readonly(true).Accede(true).Open(ctx)
 }

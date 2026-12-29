@@ -49,28 +49,9 @@ func testCaptureCommittedReorg(t *testing.T) {
 	// Genesis takes two tasks. Each later block has three transactions
 	// plus its start and end tasks on either branch.
 	lastTx := func(n uint64) uint64 { return 1 + 5*n }
-	install := func(db kv.TemporalRwDB, blocks []*types.Block) {
-		t.Helper()
-		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-			for _, b := range blocks {
-				n := b.NumberU64()
-				require.NoError(t, rawdb.WriteBlock(tx, b))
-				require.NoError(t, rawdb.WriteCanonicalHash(tx, b.Hash(), n))
-				if n == 0 {
-					continue
-				}
-				require.NoError(t, rawdb.WriteSenders(tx, b.Hash(), n, fx.senders))
-				bal, err := b.BlockAccessListSidecar().Bytes()
-				require.NoError(t, err)
-				require.NoError(t, rawdb.WriteBlockAccessListBytes(tx, b.Hash(), n, bal))
-				require.NoError(t, rawdbv3.TxNums.Append(tx, n, lastTx(n)))
-			}
-			return stages.SaveStageProgress(tx, stages.Senders, end)
-		}))
-	}
 	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) {
 		fx.seed(t, db, fromBlockStart)
-		install(db, append([]*types.Block{fx.genesis}, original...))
+		fx.installCaptureBlocks(t, db, append([]*types.Block{fx.genesis}, original...))
 	})
 	// Each call opens a fresh DB and checks the previous commit before
 	// the next operation can overwrite any state.
@@ -172,7 +153,7 @@ func testCaptureCommittedReorg(t *testing.T) {
 	run(fx.genesis, 0, original, false)
 	run(original[end-1], 13, nil, true)
 	run(original[fork-1], 10, nil, false)
-	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) { install(db, replacement[fork:]) })
+	withCaptureStageDB(t, dirs, func(db kv.TemporalRwDB) { fx.installCaptureBlocks(t, db, replacement[fork:]) })
 	run(original[fork-1], 10, replacement[fork:], false)
 	run(replacement[end-1], 14, nil, false)
 }
@@ -201,4 +182,24 @@ func captureReorgBranches(t *testing.T, observer common.Address) (*resumeBALFixt
 		require.NotEqual(t, original[i].Hash(), replacement[i].Hash())
 	}
 	return fx, original, replacement
+}
+
+func (fx *resumeBALFixture) installCaptureBlocks(t *testing.T, db kv.TemporalRwDB, blocks []*types.Block) {
+	t.Helper()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, b := range blocks {
+			n := b.NumberU64()
+			require.NoError(t, rawdb.WriteBlock(tx, b))
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, b.Hash(), n))
+			if n == fx.genesis.NumberU64() {
+				continue
+			}
+			require.NoError(t, rawdb.WriteSenders(tx, b.Hash(), n, fx.senders))
+			bal, err := b.BlockAccessListSidecar().Bytes()
+			require.NoError(t, err)
+			require.NoError(t, rawdb.WriteBlockAccessListBytes(tx, b.Hash(), n, bal))
+			require.NoError(t, rawdbv3.TxNums.Append(tx, n, 1+5*(n-fx.genesis.NumberU64())))
+		}
+		return stages.SaveStageProgress(tx, stages.Senders, blocks[len(blocks)-1].NumberU64())
+	}))
 }
