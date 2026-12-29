@@ -141,22 +141,28 @@ func newResumeBALFixtureAt(t *testing.T, observer common.Address) *resumeBALFixt
 	t.Cleanup(func() { engine.Close() })
 	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: []common.Address{sender, sender, sender}}
 
-	signer := types.LatestSignerForChainID(config.ChainID)
+	txs := fx.resumeTransactions(t, observer, target, 0)
+	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0x000000000000000000000000000000000000c01b"))
+	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 0), "the block start must write storage")
+	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 1), "tx0 must write storage")
+	return fx
+}
+
+func (fx *resumeBALFixture) resumeTransactions(t *testing.T, observer, target common.Address, nonce uint64) types.Transactions {
+	t.Helper()
+	signer := types.LatestSignerForChainID(fx.config.ChainID)
 	gasPrice := uint256.NewInt(1_000_000_000)
 	var txs types.Transactions
 	for _, txn := range []*types.LegacyTx{
-		{CommonTx: types.CommonTx{Nonce: 0, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
-		{CommonTx: types.CommonTx{Nonce: 1, To: &target, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *gasPrice},
-		{CommonTx: types.CommonTx{Nonce: 2, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
+		{CommonTx: types.CommonTx{Nonce: nonce, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
+		{CommonTx: types.CommonTx{Nonce: nonce + 1, To: &target, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *gasPrice},
+		{CommonTx: types.CommonTx{Nonce: nonce + 2, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
 	} {
 		signed, err := types.SignTx(txn, *signer, senderIsCoinbaseKey.key)
 		require.NoError(t, err)
 		txs = append(txs, signed)
 	}
-	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0x000000000000000000000000000000000000c01b"))
-	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 0), "the block start must write storage")
-	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 1), "tx0 must write storage")
-	return fx
+	return txs
 }
 
 func hasStorageChangeAt(bal types.BlockAccessList, index uint32) bool {
@@ -279,31 +285,15 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 // header carries the real state root, receipts and block access list hash.
 func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, coinbase common.Address) *types.Block {
 	t.Helper()
-	ctx := context.Background()
-	logger := log.New()
+	return fx.assembleResumeChain(t, coinbase, txs)[0]
+}
+
+func (fx *resumeBALFixture) assembleResumeChain(t *testing.T, coinbase common.Address, batches ...types.Transactions) []*types.Block {
+	t.Helper()
+	ctx, logger := t.Context(), log.New()
 	db := newResumeTestDB(t)
 	fx.seed(t, db, fromBlockStart)
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		return rawdb.WriteTd(tx, fx.genesis.Hash(), 0, *uint256.NewInt(0))
-	}))
-
-	parent := fx.genesis.Header()
-	header := types.NewEmptyHeaderForAssembling()
-	header.ParentHash = fx.genesis.Hash()
-	header.Coinbase = coinbase
-	header.Root = parent.Root
-	header.Number = *uint256.NewInt(1)
-	header.GasLimit = parent.GasLimit
-	header.Time = *fx.config.AmsterdamTime
-	header.BaseFee = misc.CalcBaseFee(fx.config, parent)
-	excessBlobGas := misc.CalcExcessBlobGas(fx.config, parent, header.Time)
-	header.ExcessBlobGas = &excessBlobGas
-	header.BlobGasUsed = new(uint64)
-	header.ParentBeaconBlockRoot = &common.Hash{}
-	slot := header.Number.Uint64()
-	header.SlotNumber = &slot
-
-	tx, err := db.BeginTemporalRo(ctx)
+	tx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
 	domains, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithParaTrieDB(db))
@@ -312,6 +302,40 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	txNum, _, err := domains.SeekCommitment(ctx, tx)
 	require.NoError(t, err)
 	domains.SetTxNum(txNum)
+
+	parent := fx.genesis
+	var blocks []*types.Block
+	for _, txs := range batches {
+		require.NoError(t, rawdb.WriteTd(tx, parent.Hash(), parent.NumberU64(), *uint256.NewInt(0)))
+		block := fx.assembleResumeChild(t, tx, domains, parent, txNum, txs, coinbase)
+		blocks = append(blocks, block)
+		parent = block
+		txNum += uint64(len(txs)) + 2
+		domains.SetTxNum(txNum)
+	}
+	return blocks
+}
+
+func (fx *resumeBALFixture) assembleResumeChild(t *testing.T, tx kv.TemporalTx, domains *execctx.SharedDomains, prev *types.Block, txNum uint64, txs types.Transactions, coinbase common.Address) *types.Block {
+	t.Helper()
+	ctx, logger := t.Context(), log.New()
+	n := prev.NumberU64() + 1
+	parent := prev.Header()
+	header := types.NewEmptyHeaderForAssembling()
+	header.ParentHash = prev.Hash()
+	header.Coinbase = coinbase
+	header.Root = parent.Root
+	header.Number = *uint256.NewInt(n)
+	header.GasLimit = parent.GasLimit
+	header.Time = *fx.config.AmsterdamTime + 12*(n-1)
+	header.BaseFee = misc.CalcBaseFee(fx.config, parent)
+	excessBlobGas := misc.CalcExcessBlobGas(fx.config, parent, header.Time)
+	header.ExcessBlobGas = &excessBlobGas
+	header.BlobGasUsed = new(uint64)
+	header.ParentBeaconBlockRoot = &common.Hash{}
+	slot := header.Number.Uint64()
+	header.SlotNumber = &slot
+
 	stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := state.New(stateReader)
 	defer ibs.Close()
@@ -327,7 +351,7 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	})
 	require.True(t, ba.HasBAL())
 	require.NoError(t, ba.Initialize(ibs, tx, logger))
-	_, _, err = ba.AddTransactions(ctx, nil, txs, accounts.InternAddress(coinbase), &vm.Config{}, ibs, nil, "resume-bal", logger)
+	_, _, err := ba.AddTransactions(ctx, nil, txs, accounts.InternAddress(coinbase), &vm.Config{}, ibs, nil, "resume-bal", logger)
 	require.NoError(t, err)
 	require.Len(t, ba.Txns, len(txs))
 	assembled, err := ba.AssembleBlock(ibs, tx, logger)
@@ -337,9 +361,9 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 		if ws == nil || ws.IsEmpty() {
 			continue
 		}
-		require.NoError(t, state.ApplyWrites(ws, domains, tx, 1, txNum, false))
+		require.NoError(t, state.ApplyWrites(ws, domains, tx, n, txNum, false))
 	}
-	root, err := domains.ComputeCommitment(ctx, tx, false, 1, txNum, "resume-bal", nil)
+	root, err := domains.ComputeCommitment(ctx, tx, false, n, txNum, "resume-bal", nil)
 	require.NoError(t, err)
 
 	finalHeader := types.CopyHeader(assembled.HeaderNoCopy())
@@ -513,7 +537,7 @@ func (fx *resumeBALFixture) execBlocks(t *testing.T, blocks []*types.Block, poin
 		for _, b := range blocks {
 			headers[b.NumberU64()] = b.Header()
 		}
-		src = &multiBlockSource{blocks: blocks, headers: headers}
+		src = captureBALSource{multiBlockSource: &multiBlockSource{blocks: blocks, headers: headers}}
 		rng.maxBlockNum = blocks[len(blocks)-1].NumberU64()
 	}
 	cfg.capture = capture

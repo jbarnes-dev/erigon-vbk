@@ -478,3 +478,15 @@ The initial sync cycle requests a two-block limit. With two tasks per block incl
 On reopen, a wrong root at block 6 must reject the entire suffix without callbacks or progress advancement. After rollback and selection of the correct canonical header, the stage resumes at 4 and delivers proofs 4–6. A final reopen checks block 6, transaction 13 and no duplicate callbacks.
 
 This covers orderly database reopen within one process. It does not simulate a process kill, power loss or an independent archive writer. Observer callbacks remain provisional until canonical finality checks succeed.
+
+## Stage 2E.15 Capture after a partial block
+
+```bash
+go test -race -count=3 -run '^TestCapturePartialResume$' ./execution/stagedsync
+```
+
+The production assembler builds three synthetic Amsterdam blocks with three signed transactions each. Each block reads a balance, increases it by one and records the updated value in the observer contract. A full run must deliver account proofs and slot-zero values 8, 9 and 10.
+
+The test seeds a prefix of block 1 after initialization, after transaction 0 or immediately before finalization. One parallel execution call completes that block and runs blocks 2 and 3. Only the two complete blocks may produce callbacks. The test checks their hashes, parents, roots, account proofs and storage values. It repeats the transaction-0 case with a prefix in state files and separately with BAL-driven commitment disabled. A wrong receipt root in block 3 must suppress the entire batch, including block 2.
+
+Both trie variants use a recording observer and a synthetic block source with access lists. This tests direct execution after a seeded checkpoint. Stage-managed database reopen is covered separately in Stage 2E.14.
