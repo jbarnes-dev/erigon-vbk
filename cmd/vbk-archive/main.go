@@ -27,6 +27,7 @@ func run(ctx context.Context) error {
 	timeout := flag.Duration("timeout", 2*time.Minute, "deadline per sync batch or total for measure, catch-up, health, lookup, recovery-status or shadow")
 	reserve := flag.Uint64("reserve-gib", 16, "minimum available GiB before each sync batch")
 	pause := flag.Duration("batch-pause", time.Second, "delay between sync batches")
+	retries := flag.Int("sync-retries", 5, "transient source retries per sync batch within its deadline (0-5)")
 	flag.Parse()
 	if flag.Arg(0) == "live-shadow" {
 		if *path != "" {
@@ -38,7 +39,9 @@ func run(ctx context.Context) error {
 		return errors.New("usage: vbk-archive [-rpc URL] live-shadow PORT (checkpoint|HEIGHT) [0xWORD ...] or vbk-archive -db DIR [-rpc URL] [-incremental] sync LIMIT [BATCHES] | stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | measure FIRST LAST | proof HEIGHT [0xWORD ...]")
 	}
 	if flag.Arg(0) == "sync" {
-		return syncArchive(ctx, *path, *url, flag.Args()[1:], syncOptions{*timeout, *pause, *reserve, *incremental}, os.Stdout)
+		return syncArchive(ctx, *path, *url, flag.Args()[1:], syncOptions{
+			timeout: *timeout, pause: *pause, reserve: *reserve, incremental: *incremental, retries: *retries,
+		}, os.Stdout)
 	}
 	if flag.Arg(0) == "measure" {
 		return measure(ctx, *path, *url, flag.Args()[1:], *timeout, *incremental, os.Stdout)

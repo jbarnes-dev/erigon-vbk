@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -29,7 +30,7 @@ func TestSyncArgs(t *testing.T) {
 	for _, args := range [][]string{nil, {"0"}, {"4097"}, {"1", "0"}, {"1", "-2"}, {"a"}, {"1", "1", "2"}} {
 		require.Error(t, syncArchive(t.Context(), dir, "", args, opts, &output))
 	}
-	for _, bad := range []syncOptions{{timeout: time.Second}, {reserve: 1}, {timeout: time.Second, reserve: 1, pause: -time.Second}, {timeout: time.Minute, reserve: math.MaxUint64}} {
+	for _, bad := range []syncOptions{{timeout: time.Minute, reserve: 1, retries: 6}, {timeout: time.Minute, reserve: 1, retries: -1}, {timeout: time.Second}, {reserve: 1}, {timeout: time.Second, reserve: 1, pause: -time.Second}, {timeout: time.Minute, reserve: math.MaxUint64}} {
 		require.Error(t, syncArchive(t.Context(), dir, "", []string{"1"}, bad, &output))
 	}
 	entries, err := os.ReadDir(dir)
@@ -77,13 +78,34 @@ func TestSyncCommand(t *testing.T) {
 	srv := rpc.NewServer(1, false, false, false, log.New(), 0)
 	defer srv.Stop()
 	require.NoError(t, srv.RegisterName("eth", source))
-	server := httptest.NewServer(srv)
+	var guards, failures atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var req struct{ Method string }
+		if json.Unmarshal(body, &req) != nil {
+			return
+		}
+		if req.Method == "eth_syncing" {
+			guards.Add(1)
+		}
+		// On resume, interrupt the first header read after the source guard.
+		if req.Method == "eth_getHeaderByNumber" && !source.drift.Load() && source.requests.Load() > 0 && failures.CompareAndSwap(0, 1) {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
 	defer server.Close()
-	opts := syncOptions{timeout: time.Minute, reserve: 1}
+	opts := syncOptions{timeout: time.Minute, reserve: 1, retries: 1}
 	var output bytes.Buffer
 	source.drift.Store(true)
 	require.ErrorContains(t, syncArchive(ctx, path, server.URL, []string{"2"}, opts, &output), "finalized successor changed")
 	require.Empty(t, output.String())
+	require.Equal(t, int32(1), guards.Load())
 	func() {
 		db, e := vbkarchive.OpenReadOnly(ctx, path)
 		require.NoError(t, e)
@@ -96,6 +118,7 @@ func TestSyncCommand(t *testing.T) {
 	source.drift.Store(false)
 	require.NoError(t, syncArchive(ctx, path, server.URL, []string{"1", "3"}, opts, &output))
 	require.Equal(t, int32(1), source.requests.Load())
+	require.Equal(t, int32(4), guards.Load())
 	dec := json.NewDecoder(&output)
 	for _, complete := range []bool{false, true} {
 		var p syncProgress
@@ -110,7 +133,7 @@ func TestSyncCommand(t *testing.T) {
 
 func TestSyncSourceGuard(t *testing.T) {
 	opts := syncOptions{timeout: time.Minute, reserve: 1}
-	for _, reply := range []string{"null", "true", "{}"} {
+	for _, reply := range []string{"null", "true", "{}", `{"startingBlock":"0x0","currentBlock":"0x1","highestBlock":"0x2"}`} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req struct{ ID json.RawMessage }
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -122,6 +145,11 @@ func TestSyncSourceGuard(t *testing.T) {
 		err := syncArchive(t.Context(), t.TempDir(), server.URL, []string{"1"}, opts, &output)
 		server.Close()
 		require.ErrorContains(t, err, "eth_syncing")
+		if reply == "true" || len(reply) > 4 {
+			require.ErrorIs(t, err, errSourceSyncing)
+		} else {
+			require.Empty(t, transientSource(err))
+		}
 		require.Empty(t, output.String())
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(250 * time.Millisecond) }))

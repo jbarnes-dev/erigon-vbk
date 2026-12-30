@@ -10,6 +10,7 @@ import sys
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 FIRST = 18272987
+STALE_AFTER = timedelta(seconds=600)
 WINDOWS = (FIRST, 18475023, 19330553, 21445685, 23560817, 24575358, 25675949)
 SLOTS = tuple(f"0x{key:064x}" for key in (5, 999))
 # The two historical export sets from rpc/jsonrpc/testdata/keeper.json.
@@ -26,33 +27,33 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def finished(row):
-    return datetime.fromisoformat(row["started"].replace("Z", "+00:00")) + timedelta(
-        milliseconds=row["elapsed_ms"]
-    )
-
-
 def progress(path):
     # Ignore an in-flight unterminated line. Never open MDBX in progress mode.
-    first = last = None
+    last = None
     with path.open() as stream:
         for line in stream:
             if not line.endswith("\n"):
                 break
             row = json.loads(line)
-            if first is None or first["target"] != row["target"]:
-                first = row
+            started = datetime.fromisoformat(row["started"].replace("Z", "+00:00"))
+            finished = started + timedelta(milliseconds=row["elapsed_ms"])
+            if last is None or row["target"] != last["target"] or started - last_finished > STALE_AFTER:
+                first_verified = row["verified"]
+                first_finished = finished
             last = row
+            last_finished = finished
     check(last, "no completed batches")
     remaining = last["target"] - last["verified"]
     check(remaining >= 0, "verified height exceeds target")
-    report = dict(last, remaining=remaining)
-    elapsed = (finished(last) - finished(first)).total_seconds()
-    added = last["verified"] - first["verified"]
-    if elapsed > 0 and added > 0 and remaining:
+    age = datetime.now(timezone.utc) - last_finished
+    stale = not last.get("complete", remaining == 0) and age > STALE_AFTER
+    report = dict(last, remaining=remaining, age_seconds=max(0, age.total_seconds()), stale=stale)
+    elapsed = (last_finished - first_finished).total_seconds()
+    added = last["verified"] - first_verified
+    if not stale and elapsed > 0 and added > 0 and remaining:
         rate = added / elapsed
         report["heights_per_second"] = round(rate, 2)
-        report["estimated_pass_end"] = (finished(last) + timedelta(seconds=remaining / rate)).isoformat()
+        report["estimated_pass_end"] = (last_finished + timedelta(seconds=remaining / rate)).isoformat()
     return report
 
 

@@ -65,3 +65,41 @@ docker run --rm --network none erigon-vbk-zabbix
 ```
 
 The tests also run with `python3 -B -m unittest -v` from this directory.
+
+## Offline backfill alerts
+
+Use `backfill.xml` independently of the private RPC template. It works during historical sync before the live listener exists. The watchdog needs Python 3.9+ on Linux and the existing runner's combined run.log, progress.jsonl and backfill.lock. Run it in the host PID namespace with access to the runner's file descriptors. It checks the exact lock device and inode, including inherited Bash descriptor 9. No archive directory permissions need changing.
+
+A missing runner lock before the last completion marker fails the check immediately. A held lock with no completed batch for 600 seconds also fails. Each pass starts a fresh grace period. After pass three finishes, allow 49 minutes for recovery status and seven sample commands with six-minute deadlines. The final marker keeps the check healthy until another run starts. Always run the separate offline verification after exit.
+
+From the fork root on pleione2, copy the small files into the operator's home on etherone.
+
+```sh
+scp scripts/vbk-watch.py scripts/vbk-check.py scripts/vbk-zabbix/vbk-backfill-watch.service scripts/vbk-zabbix/vbk-backfill-watch.timer etherone:
+```
+
+On etherone as root, check the report first. The defaults assume /mnt/ethdata/vbk-shadow. For a different VBK_ROOT, set it for the direct check and adjust the service Environment line before installing. Keep the monitor independent of the backfill process.
+
+```sh
+cd "$HOME"
+python3 vbk-check.py progress
+python3 vbk-watch.py
+```
+
+Expect running, checking or completed. Investigate stopped, stalled or error before proceeding. If Bash holds the lock but the report disagrees, check host /proc visibility and the runner's descriptor 9. Do not launch a second runner based on a watchdog alert.
+
+```sh
+install -D -m 0755 vbk-watch.py /usr/local/lib/zabbix/vbk-watch.py
+install -m 0644 vbk-backfill-watch.service vbk-backfill-watch.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start vbk-backfill-watch.service &&
+    systemctl enable --now vbk-backfill-watch.timer
+journalctl -u vbk-backfill-watch.service -n 8 --no-pager
+runuser -u zabbix -- stat -c %Y /run/vbk-backfill/healthy
+```
+
+Only a successful check touches the empty heartbeat file. The timer repeats every minute. The service records the JSON report in the journal. A failed check leaves the last success timestamp intact. The monitor writes nothing to the archive.
+
+Import backfill.xml into Zabbix 5 and link **Template Erigon VBK Backfill** to this host. Confirm the agent reports the heartbeat modification time every minute. The High trigger checks for clock difference over 240 seconds or missing data for five minutes. Keep the agent and server clocks synchronized. Check notification action filters and test delivery on an isolated monitored host by stopping only the timer, then restarting it and verifying recovery. No agent UserParameter or access to the private archive is required.
+
+After the final verification, unlink and clear this separate template before disabling the timer with `systemctl disable --now vbk-backfill-watch.timer`. The private live monitor has its own configuration.

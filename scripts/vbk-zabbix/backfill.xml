@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<zabbix_export>
+    <version>5.0</version>
+    <date>2026-12-30T23:50:00Z</date>
+    <groups>
+        <group>
+            <name>Templates/Applications</name>
+        </group>
+    </groups>
+    <templates>
+        <template>
+            <template>Template Erigon VBK Backfill</template>
+            <name>Template Erigon VBK Backfill</name>
+            <description>Local offline backfill heartbeat. Requires the vbk-backfill-watch timer.</description>
+            <groups>
+                <group>
+                    <name>Templates/Applications</name>
+                </group>
+            </groups>
+            <items>
+                <item>
+                    <name>VBK backfill last healthy check</name>
+                    <key>vfs.file.time[/run/vbk-backfill/healthy,modify]</key>
+                    <delay>1m</delay>
+                    <history>7d</history>
+                    <trends>0</trends>
+                    <value_type>UNSIGNED</value_type>
+                    <units>unixtime</units>
+                </item>
+            </items>
+        </template>
+    </templates>
+    <triggers>
+        <trigger>
+            <expression>{Template Erigon VBK Backfill:vfs.file.time[/run/vbk-backfill/healthy,modify].fuzzytime(240)}=0 or {Template Erigon VBK Backfill:vfs.file.time[/run/vbk-backfill/healthy,modify].nodata(5m)}=1</expression>
+            <name>VBK backfill stopped, stalled or watchdog unavailable</name>
+            <priority>HIGH</priority>
+        </trigger>
+    </triggers>
+</zabbix_export>

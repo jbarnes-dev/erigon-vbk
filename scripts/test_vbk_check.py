@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
@@ -48,6 +49,9 @@ class CheckTests(unittest.TestCase):
         result = checker["verify"](self.root, self.call)
         self.assertEqual(result["checkpoint"], self.end)
         self.assertEqual(result["keeper_exports"], 2)
+        report = self.progress_at(datetime(2026, 12, 31, tzinfo=timezone.utc))
+        self.assertFalse(report["stale"])
+        self.assertNotIn("estimated_pass_end", report)
 
     def test_unpublished_and_changed_export(self):
         for key, value in (("pending", 1), ("scan", {}), ("savedNextHash", "0x01"), ("checkpoint", 0)):
@@ -118,14 +122,59 @@ class CheckTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "RPC failed"):
                 read("http://127.0.0.1:8545")
 
+    def progress_at(self, now):
+        progress = checker["progress"]
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = now
+        with patch.dict(progress.__globals__, {"datetime": clock}):
+            return progress(self.progress)
+
     def test_progress_with_partial_line(self):
         first = dict(self.row, verified=self.end - 1024, complete=False, finalized=0,
                      started="2026-12-30T02:39:30.364848272Z")
         last = dict(self.row, verified=self.end - 512, complete=False, finalized=0)
         self.progress.write_text(json.dumps(first) + "\n" + json.dumps(last) + "\n{")
-        report = checker["progress"](self.progress)
+        report = self.progress_at(datetime(2026, 12, 30, 2, 39, 42, tzinfo=timezone.utc))
         self.assertEqual(report["remaining"], 512)
         self.assertEqual(report["heights_per_second"], 51.2)
+
+    def test_progress_excludes_restart_downtime(self):
+        stopped = datetime(2026, 12, 30, 8, 21, 5, tzinfo=timezone.utc)
+        restarted = stopped + timedelta(hours=15, minutes=24)
+        rows = [
+            dict(self.row, started=(end - timedelta(seconds=3)).isoformat(), elapsed_ms=3000,
+                 verified=height, complete=False, finalized=0)
+            for end, height in (
+                (stopped - timedelta(seconds=5), 22029786),
+                (stopped, 22030298),
+                (restarted, 22030810),
+                (restarted + timedelta(seconds=4), 22031322),
+            )
+        ]
+        self.progress.write_text("".join(json.dumps(row) + "\n" for row in rows[:2]))
+        report = self.progress_at(stopped + timedelta(seconds=600))
+        self.assertFalse(report["stale"])
+        self.assertEqual(report["heights_per_second"], 102.4)
+        report = self.progress_at(stopped + timedelta(seconds=601))
+        self.assertTrue(report["stale"])
+        self.assertEqual(report["age_seconds"], 601)
+        self.assertNotIn("heights_per_second", report)
+        self.assertNotIn("estimated_pass_end", report)
+
+        with self.progress.open("a") as stream:
+            print(json.dumps(rows[2]), file=stream)
+        report = self.progress_at(restarted)
+        self.assertFalse(report["stale"])
+        self.assertNotIn("estimated_pass_end", report)
+
+        with self.progress.open("a") as stream:
+            print(json.dumps(rows[3]), file=stream)
+        last = restarted + timedelta(seconds=4)
+        report = self.progress_at(last)
+        self.assertEqual(report["heights_per_second"], 128)
+        self.assertEqual(report["verified"], 22031322)
+        self.assertEqual(report["estimated_pass_end"],
+                         (last + timedelta(seconds=(self.end - 22031322) / 128)).isoformat())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+[Unit]
+Description=Check the local VBK backfill and refresh its healthy heartbeat
+
+[Service]
+Type=oneshot
+Environment=VBK_ROOT=/mnt/ethdata/vbk-shadow
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/zabbix/vbk-watch.py
+ExecStartPost=/usr/bin/touch /run/vbk-backfill/healthy
+RuntimeDirectory=vbk-backfill
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+UMask=0022
+TimeoutStartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
