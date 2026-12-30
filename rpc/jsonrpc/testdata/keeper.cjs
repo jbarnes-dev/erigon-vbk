@@ -7,7 +7,7 @@ const { createRequire } = require('node:module');
 const { resolve } = require('node:path');
 const { compileFunction } = require('node:vm');
 const fixture = require('./keeper.json');
-const [keeperDir, hit, miss] = process.argv.slice(2);
+const [keeperDir, hit, miss, dropped] = process.argv.slice(2);
 const keeperPath = resolve(keeperDir, 'ethInteractor.js');
 const keeperSource = require('node:fs').readFileSync(keeperPath, 'utf8');
 const requireKeeper = createRequire(keeperPath);
@@ -68,16 +68,13 @@ function postProof(endpoint, payload) {
 async function replay(mode) {
     const callData = Object.keys(fixture.calls);
     const proofKeys = Object.keys(fixture.proofs);
-    const methodOrder = [
-        'net_listening', 'eth_getBlockByNumber',
+    const exportMethods = [
+        'eth_getBlockByNumber',
         ...callData.map(() => 'eth_call'),
         ...proofKeys.map(() => 'eth_getProof'),
     ];
-    const proofs = [];
-    let rejection;
+    let methodOrder, proofs, requestIndex, callIndex, failure, rejection;
     let providerError;
-    let requestIndex = 0;
-    let callIndex = 0;
     const provider = {
         async send(payload, respond) {
             const { method, params, id } = payload;
@@ -112,15 +109,28 @@ async function replay(mode) {
                             proofs.push(structuredClone(result));
                             break;
                         }
+                        const reject = proofs.length === 1 ? failure : undefined;
+                        if (reject === 'dropped') {
+                            let disconnect;
+                            await assert.rejects(postProof(dropped, payload), error => {
+                                assert.equal(error.code, 'ECONNRESET');
+                                disconnect = error;
+                                return true;
+                            });
+                            rejection = disconnect.message;
+                            respond(disconnect);
+                            return;
+                        }
                         // Keep Web3's original payload, including its selector and ID.
-                        const deny = mode === 'reject-second' && proofs.length === 1;
-                        const wire = await postProof(deny ? miss : hit, payload);
+                        const wire = reject === 'unsupported'
+                            ? { jsonrpc: '2.0', id, error: { code: -32601, message: 'eth_getProof is not available' } }
+                            : await postProof(reject === 'pruned' ? miss : hit, payload);
                         assert.equal(wire.jsonrpc, '2.0');
                         assert.equal(wire.id, id);
-                        if (deny) {
-                            assert.equal(wire.error.code, 4444);
+                        if (reject) {
+                            assert.equal(wire.error.code, reject === 'pruned' ? 4444 : -32601);
                             assert.ok(!('result' in wire));
-                            rejection = wire.error.message;
+                            rejection = 'Returned error: ' + wire.error.message;
                         } else {
                             assert.ok(!('error' in wire));
                             assert.deepEqual(wire.result, fixture.proofs[key]);
@@ -141,18 +151,33 @@ async function replay(mode) {
         },
     };
     const keeper = loadKeeper(new Web3(provider), fixture.address);
-    const { result } = await keeper.getExports([
-        keeper.InteractorConfig.verusSystemId, fixture.heightstart, fixture.heightend,
-    ]);
-    if (providerError) throw providerError;
-    assert.equal(requestIndex, methodOrder.length);
-    if (mode === 'reject-second') {
+    const args = [keeper.InteractorConfig.verusSystemId, fixture.heightstart, fixture.heightend];
+    async function getExports(methods, fail) {
+        methodOrder = methods;
+        failure = fail;
+        proofs = [];
+        requestIndex = callIndex = 0;
+        const response = await keeper.getExports(args);
+        if (providerError) throw providerError;
+        assert.equal(requestIndex, methodOrder.length);
+        return response;
+    }
+
+    const firstRequest = ['net_listening', ...exportMethods];
+    let response;
+    if (mode === 'recorded' || mode === 'archived') {
+        response = await getExports(firstRequest);
+    } else {
+        const failed = await getExports(firstRequest, mode);
         assert.ok(rejection);
         assert.equal(proofs.length, 1);
-        assert.equal(result.error, true);
-        assert.ok(result.message.includes(rejection));
-        return;
+        assert.deepEqual(failed, { result: { error: true, message: rejection } });
+        response = await getExports(exportMethods);
+        assert.deepEqual(await getExports(['eth_getBlockByNumber']), response);
+        return response.result;
     }
+
+    const { result } = response;
     assert.ok(Array.isArray(result), JSON.stringify(result));
     assert.equal(result.length, 2);
     assert.equal(proofs.length, result.length);
@@ -177,8 +202,10 @@ async function main() {
     const recorded = await replay('recorded');
     assert.equal(createHash('sha256').update(JSON.stringify(recorded)).digest('hex'),
         'af6ae973a1df38fc17babec86bbe57e27044936bd767e8ebabf3e143384e9364');
-    await replay('reject-second');
     assert.deepEqual(await replay('archived'), recorded);
+    for (const failure of ['pruned', 'unsupported', 'dropped']) {
+        assert.deepEqual(await replay(failure), recorded, failure);
+    }
     console.log('Keeper replay passed');
 }
 

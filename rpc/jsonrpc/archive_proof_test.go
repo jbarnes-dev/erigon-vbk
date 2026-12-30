@@ -136,6 +136,8 @@ func TestGetProofArchive(t *testing.T) {
 		got, nativeErr := native.GetProof(ctx, bank, nil, latest)
 		require.NoError(t, nativeErr)
 		require.Equal(t, want, got)
+		_, strictErr := native.resolveProof(ctx, bank, nil, latest, true)
+		require.ErrorContains(t, strictErr, "no published archive proof")
 	})
 	t.Run("loopback", func(t *testing.T) {
 		local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -258,6 +260,10 @@ func testArchiveHTTPLoopback(t *testing.T, api *APIImpl, archive kv.RoDB, addres
 	want := proof.StorageProof[0]
 	want.Key = "0x5"
 	require.Equal(t, want, result.StorageProof[0])
+	var local accounts.AccProofResult
+	require.NoError(t, client.CallContext(ctx, &local, "vbk_getArchivedProof", address, []string{"0x5"}, hexutil.EncodeUint64(number)))
+	require.Equal(t, result, local)
+	require.ErrorContains(t, client.CallContext(ctx, &local, "vbk_getArchivedProof", common.Address{42}, []string{}, hexutil.EncodeUint64(number)), "no published archive proof")
 	var coded rpc.Error
 	require.ErrorAs(t, client.CallContext(ctx, &result, "eth_getProof", common.Address{42}, []string{}, hexutil.EncodeUint64(number)), &coded)
 	require.Equal(t, 4444, coded.ErrorCode())

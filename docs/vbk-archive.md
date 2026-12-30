@@ -383,6 +383,8 @@ Both variables unset skips the test. The test copies the pilot data file to a te
 
 Keeper receives recorded responses for connectivity, block and contract queries. Node sends Web3 proof requests to two test-owned IPv4 loopback HTTP listeners using the original payloads. It checks request order, address, selector, full-width slots, response IDs and complete proofs, including values. With the archive detached for just the second request, Keeper must return the native pruning failure without a partial export. With the archive attached for both, fresh Keeper output must match both recorded exports, including 5934 and 5722 serialized proof bytes. A fixed digest also checks the baseline output.
 
+The replay also fails the second proof with a pruning error, an unsupported method and a dropped connection. Each case checks for a partial export and retries on the same Keeper instance. To compare the two recorded slots with a trusted native mainnet endpoint, additionally set `VBK_SHADOW_REFERENCE` to its HTTP URL. This optional subtest needs network access. Keep `VBK_KEEPER_PILOT` pointed at the small, closed single-height pilot above. Copying a full archive would consume substantial temporary space.
+
 This covers one historical request through the private handler. It does not demonstrate a contiguous backfill, remote transport, live contract reads, remote KV consistency or acceptance by verusd. Keep production routing and retention unchanged.
 
 ## Stage 2E.9 caller rollback after proof delivery
@@ -692,7 +694,7 @@ curl --fail --silent --show-error --noproxy '*' http://127.0.0.1:9545 \
 - `checkpoint`, `pending` and `pendingFull` describe local durable progress. `writerFailed` reports a terminal intake error. `lastPollUnix`, `state` and `finalized` describe the last completed poll. Zero timestamps mean startup and zero finalized means no successful tip read for that poll.
 - Expect `starting`, then `ok` or `catching_up`. A `gap` at the tip can clear after another block finalizes. Investigate persistent gaps, `error`, a stale poll time, a full queue, increasing lag or any writer failure. Inspect Erigon logs for details. Check writer health separately from the last poll result.
 - Compare historical `eth_getProof` responses against the regular endpoint at the same finalized block hash. The private handler respects the state floor and validates the canonical header before reading published proofs. Native fallback still serves eligible misses, so a successful response alone cannot demonstrate coverage. Check the checkpoint and run offline shadow verification as well. A published conflict returns an error.
-- The endpoint allows only `eth_getProof` and `vbk_status`. It cannot serve the rest of Keeper's RPC traffic. Public HTTP, authenticated APIs and standalone rpcdaemon retain their existing behavior. Remote KV routing remains out of scope.
+- The endpoint allows only `eth_getProof`, `vbk_getArchivedProof` and `vbk_status`. The archive-only method is described under [Live comparisons](#live-comparisons). It cannot serve the rest of Keeper's RPC traffic. Public HTTP, authenticated APIs and standalone rpcdaemon retain their existing behavior. Remote KV routing remains out of scope.
 
 ### Publication and recovery
 
@@ -712,3 +714,111 @@ go test -race -count=2 -run 'TestRepairTail|TestCaptureSlotStage|TestArchiveRPCS
 ```
 
 The service fixture uses local MDBX, synthetic canonical headers over the recorded launch root, a simulated native tail proof and a real loopback client. The historical repair fixture exercises a changed root and actual recorded inventory. The Keeper replay above uses real HTTP for proofs and recorded contract reads. None of these tests starts a synchronized live mainnet node.
+
+## Resumable historical sync on etherone
+
+Use the offline CLI beside the existing Erigon service. Leave Erigon and Keeper running with their current settings. Do not add the live capture flags or delete commitment history. The script writes only to a dedicated archive and its logs. The RPC source must be a trusted synced mainnet Erigon with historical proofs, debug storage range and block traces. It uses local HTTP by default.
+
+### Prepare and pilot
+
+From the fork on pleione2, build the CLI only and copy it with the Bash runner. Adjust the SSH destination if necessary. Use a Linux build compatible with etherone.
+
+```bash
+mkdir -p build/bin
+GOEXPERIMENT=jsonv2 go build -o build/bin/vbk-archive ./cmd/vbk-archive
+sha256sum build/bin/vbk-archive scripts/vbk-backfill.sh
+scp build/bin/vbk-archive scripts/vbk-backfill.sh etherone:
+```
+
+On etherone, compare the hashes. Use the normal data owner. Check that the expected local data filesystem is mounted. The example reserves 128 GiB for other uses and budgets another 80 GiB for the archive. Allow additional capacity for Erigon growth. The reserve is a stop threshold checked before each batch. It cannot prevent concurrent disk use or guarantee an upper bound on a batch.
+
+```bash
+cd "$HOME"
+sha256sum vbk-archive vbk-backfill.sh
+findmnt -T /mnt/ethdata
+df -h /mnt/ethdata
+mkdir -m 700 /mnt/ethdata/vbk-shadow
+bash "$HOME/vbk-backfill.sh" pilot
+```
+
+Use a fresh directory for the first pilot. If it already exists, inspect its ownership and contents before resuming. The pilot adds two batches of 128 heights, checks 16 launch proofs for slots 5 and 999, then prints recovery status. Starting empty, expect verified 18273242, pending 0 and checkpoint 0. Repeating the pilot advances the same archive. Check source CPU, disk latency, sync progress and Keeper responsiveness before proceeding.
+
+### Run and monitor
+
+The runner uses Bash, flock, grep, date and tail. It accepts VBK_BIN, VBK_ROOT, VBK_RPC and VBK_RESERVE_GIB overrides. Keep any overrides consistent on restart. Only one process should own the archive.
+
+```bash
+root=/mnt/ethdata/vbk-shadow
+nohup bash "$HOME/vbk-backfill.sh" run >>"$root/run.log" 2>&1 </dev/null &
+echo "Runner PID $!"
+tail -n 3 "$root/progress.jsonl"
+tail -n 8 "$root/run.log"
+df -h "$root"
+```
+
+The first pass may take several days. See [the sizing study](vbk-backfill-sizing.md) for measured costs. Each pass uses 512-height batches with a six-minute deadline per batch and a two-second pause between batches. A single batch is serial. Stop if the source falls behind or other consumers are affected. Each batch requires an explicit false response from eth_syncing. This check alone cannot detect a stalled node.
+
+The runner makes three passes. The first publishes through the predecessor of the initially pinned finalized header. Newer blocks may have accumulated during the run. The remaining passes each select a fresh target. The script then prints recovery status and compares proofs for 112 heights and 224 storage slots across seven historical ranges. Look for the final completion message. Check actual finality lag again before any subsequent live trial. The live service requires at most 4096 outstanding heights, a clean queue and a successful startup check within 30 seconds. A single missing finalized tip is expected when its successor is still unfinalized.
+
+### Resume and diagnose
+
+Use `kill -TERM PID` with the verified runner PID to stop. Wait for the runner and its child to exit. After any interruption inspect the last error and run
+
+```bash
+"$HOME/vbk-archive" -db /mnt/ethdata/vbk-shadow recovery-status
+```
+
+Rerun the same background command once the cause is resolved. Keep the same database. Never delete the lock file or edit the cursor. The archive is exclusive during a sync invocation, so use the JSONL progress file while running. A terminal error stops the script. A later restart can safely repeat earlier passes. If tracing is unavailable, investigate first. A small sync without `-incremental` can fetch full verified inventories at changed roots, at potentially higher cost. Stop on header or proof conflicts.
+
+### Command semantics
+
+`vbk-archive -db DIR -rpc URL -incremental -timeout 6m -reserve-gib 128 -batch-pause 2s sync 512 20000` processes up to 20,000 batches, returning early at the pinned target. The first argument accepts 1–4096 heights. The optional batch count defaults to one. A successful bounded call can have `complete=false`. The command defaults to a 16 GiB reserve, a one-second pause and a two-minute batch timeout. Requests have a 30-second HTTP timeout and redirects are rejected.
+
+Each successful batch prints one JSON line. `verified` is the durable scan cursor, `target` the fixed final height of the pass and `finalized` the archive's published checkpoint. `started`, `elapsed_ms` and `free_bytes_before` describe that batch. The progress file is informational. MDBX is authoritative. A failed or interrupted batch may have saved records beyond the cursor. Retrying rechecks those records. The cursor commits only after validating the contiguous headers, account proofs and storage inventory roots. This integrates the bootstrap scan with ingestion. A separate bootstrap invocation is unnecessary. Only the final transaction publishes the pass. A nonempty pending queue requires the separate offline recovery procedure.
+
+### Check progress and verify the completed run
+
+The optional Python 3 checker uses the standard library and the existing CLI. It can be copied separately without restarting the runner. It uses the same VBK_ROOT, VBK_BIN and VBK_RPC defaults. From pleione2 run `scp scripts/vbk-check.py etherone:` and use the following on etherone.
+
+```bash
+python3 "$HOME/vbk-check.py" progress
+# Only after the final completion line and runner exit
+python3 "$HOME/vbk-check.py" verify
+```
+
+Progress reads only progress.jsonl. It estimates the current pass from completed batches sharing its target, including pauses and downtime. It ignores an unfinished final line. A stopped runner can leave a stale estimate. Check the log timestamps.
+
+Verification expects the combined run.log from the background command above. It checks the three publication summaries, all seven sample summaries, and the checkpoint against the final progress row and recovery status. It rejects active scans, pending captures and unpublished successors. It compares the last 16 published blocks against the source and checks the two recorded Keeper export slots at 18475023. Both lookup calls must report a local archive hit. Shadow alone can compare unpublished records. Verification uses read-only commands and does not copy the archive.
+
+The reported lag is the sampled finalized height minus the published checkpoint. A successful historical check can still leave a lag above the 4096-height live startup limit. Repeat offline sync near rollout. The separate health command also checks for the next candidate. It can report a missing canonical capture immediately after offline sync because the finalized successor has no queued proof. Never infer readiness for pruning or live deployment solely from these samples.
+
+## Live comparisons
+
+Run these checks on an isolated, synchronized node after historical verification and catch-up, with the private service enabled and native commitment history retained. Keep the running backfill binary and database untouched. Build the CLI from the same revision as the candidate node under a separate filename. The reference must serve native mainnet proofs and finalized headers for the full sampled range. Use an independent reference when available.
+
+`vbk_getArchivedProof` takes the same parameters as `eth_getProof` on the private IPv4 loopback listener. It requires a canonical published archive hit and fails if the request would need native fallback. Ordinary private `eth_getProof` retains fallback. Neither the checker nor this CLI mode opens the archive database.
+
+From the fork root, with the candidate service already running, choose a binary path on the data array.
+
+```bash
+export VBK_BIN=/mnt/ethdata/vbk-shadow/vbk-archive-live
+export VBK_RPC=http://127.0.0.1:8545
+export VBK_PROOF_PORT=9545
+"$VBK_BIN" -rpc "$VBK_RPC" -timeout 30s live-shadow "$VBK_PROOF_PORT" checkpoint
+"$VBK_BIN" -rpc "$VBK_RPC" -timeout 30s live-shadow "$VBK_PROOF_PORT" 18475023 \
+  0x642a1098edf9313f44ed951c8179b375c1005f10c6dd407564f5555a8719ed09
+python3 scripts/vbk-check.py live
+```
+
+Each comparison verifies the native proof against the reference header, compares the strict result by canonical hash and the ordinary result by number, then rechecks the reference header. A missing or failed writer status, full queue, invalid poll state or poll age outside 0–90 seconds stops the check. Published heights can still be compared during `gap` and `catching_up`. Monitor lag and persistent gaps separately.
+
+The Python command checks the checkpoint, one older height rotating by UTC minute across seven 16-block windows, and both recorded Keeper export values at 18475023. It rejects checkpoint regression within a sample. To save successful comparisons on the array and stop at the first failure, run the following in a supervised shell.
+
+```bash
+while true; do
+  python3 scripts/vbk-check.py live >> /mnt/ethdata/vbk-shadow/live.jsonl || exit 1
+  sleep 60
+done
+```
+
+On failure rerun the individual CLI comparison for diagnostics. Preserve the time, checkpoint, block hash and node logs. Leave native routing and retention intact. Use the [Zabbix setup](../scripts/vbk-zabbix/README.md) for service health and the [retirement plan](vbk-retirement.md) for rehearsal and rollback requirements. Sampled agreement alone cannot establish complete coverage.

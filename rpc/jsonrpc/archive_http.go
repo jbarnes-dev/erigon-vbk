@@ -26,6 +26,13 @@ func (a archiveProofAPI) GetProof(ctx context.Context, address common.Address, k
 	return a.api.GetProof(ctx, address, keys, block)
 }
 
+type archiveDiagnostic struct{ api *APIImpl }
+
+// GetArchivedProof is registered only on the dedicated loopback listener.
+func (a archiveDiagnostic) GetArchivedProof(ctx context.Context, address common.Address, keys StorageKeys, block rpc.BlockNumberOrHash) (*accounts.AccProofResult, error) {
+	return a.api.resolveProof(ctx, address, keys, &block, true)
+}
+
 // StartArchiveRPC assigns the archive to a dedicated API instance and serves it
 // on IPv4 loopback. Call stop before closing the execution or archive database.
 func StartArchiveRPC(ctx context.Context, port int, api *APIImpl, archive kv.RoDB, status any, logger log.Logger) (func(), error) {
@@ -41,12 +48,15 @@ func startArchiveRPC(ctx context.Context, port int, api *APIImpl, archive kv.RoD
 		return "", nil, err
 	}
 	server := rpc.NewServer(1, false, false, true, logger, 0)
-	server.SetAllowList(rpc.AllowList{"eth_getProof": {}, "vbk_status": {}})
+	server.SetAllowList(rpc.AllowList{"eth_getProof": {}, "vbk_status": {}, "vbk_getArchivedProof": {}})
 	server.SetBatchLimit(8)
 	if err := server.RegisterName("eth", archiveProofAPI{api}); err != nil {
 		return "", nil, err
 	}
 	if err := server.RegisterName("vbk", status); err != nil {
+		return "", nil, err
+	}
+	if err := server.RegisterName("vbk", archiveDiagnostic{api}); err != nil {
 		return "", nil, err
 	}
 	var lc net.ListenConfig

@@ -43,16 +43,29 @@ func readScan(tx kv.Tx) (scan, error) {
 // Bootstrap verifies an offline backfill in bounded batches. Only a complete
 // chain to the pinned finalized successor may publish a checkpoint.
 func Bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (BootstrapStatus, error) {
-	return bootstrap(ctx, db, client, limit, false)
+	return bootstrap(ctx, db, client, limit, scanOptions{})
 }
 
 // Recover permits pending candidates while verifying a backfilled range.
 // Keep intake stopped until the replacement checkpoint is committed.
 func Recover(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64) (BootstrapStatus, error) {
-	return bootstrap(ctx, db, client, limit, true)
+	return bootstrap(ctx, db, client, limit, scanOptions{recoverPending: true})
 }
 
-func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, recoverPending bool) (BootstrapStatus, error) {
+type scanOptions struct {
+	recoverPending bool
+	fill           bool
+	incremental    bool
+}
+
+// SyncBatch fills and verifies the next contiguous offline batch under
+// exclusive ownership. Only the final batch publishes the pinned target.
+// Interrupted writes ahead of the scan cursor are checked again on replay.
+func SyncBatch(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, incremental bool) (BootstrapStatus, error) {
+	return bootstrap(ctx, db, client, limit, scanOptions{fill: true, incremental: incremental})
+}
+
+func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64, opts scanOptions) (BootstrapStatus, error) {
 	var status BootstrapStatus
 	if limit == 0 || limit > 4096 {
 		return status, errors.New("bootstrap limit must be 1 to 4096")
@@ -66,7 +79,24 @@ func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 			return err
 		}
 		saved, err = readScan(tx)
-		return err
+		if err != nil || !opts.fill {
+			return err
+		}
+		queued, countErr := tx.Count(pending)
+		if countErr != nil {
+			return countErr
+		}
+		if queued != 0 {
+			return errors.New("sync requires an empty pending queue")
+		}
+		for _, boundary := range []Header{base, saved.Last} {
+			if boundary.Number != 0 {
+				if _, checkErr := checkedRecord(tx, boundary); checkErr != nil {
+					return checkErr
+				}
+			}
+		}
+		return nil
 	}); err != nil {
 		return status, err
 	}
@@ -123,6 +153,30 @@ func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 	if complete && tip.ParentHash != parent.Hash {
 		return status, errors.New("bootstrap finalized parent conflict")
 	}
+	if opts.fill {
+		for i, h := range headers {
+			var successor *Header
+			if i+1 < len(headers) {
+				successor = &headers[i+1]
+			} else if complete {
+				successor = &tip
+			}
+			if captureErr := captureHeader(ctx, client, db, h, opts.incremental, successor, nil); captureErr != nil {
+				return status, fmt.Errorf("sync height %d: %w", h.Number, captureErr)
+			}
+		}
+		// Ingestion may take minutes. Recheck the pinned successor after
+		// the final batch before making any part of the scan visible.
+		if complete {
+			current, lookupErr := getHeader(ctx, client, uint64(tip.Number))
+			if lookupErr != nil {
+				return status, lookupErr
+			}
+			if current != tip {
+				return status, errors.New("sync finalized successor changed")
+			}
+		}
+	}
 	err = db.Update(ctx, func(tx kv.RwTx) error {
 		current, readErr := checkpoint(tx)
 		if readErr != nil {
@@ -144,7 +198,7 @@ func bootstrap(ctx context.Context, db kv.RwDB, client *rpc.Client, limit uint64
 		if readErr != nil {
 			return readErr
 		}
-		if queued != 0 && !recoverPending {
+		if queued != 0 && !opts.recoverPending {
 			return errors.New("bootstrap requires an empty pending queue")
 		}
 		if last.Number != 0 {

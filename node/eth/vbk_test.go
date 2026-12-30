@@ -72,6 +72,20 @@ func (p tailProof) GetProof(_ context.Context, addr common.Address, keys jsonrpc
 	return p.proof, nil
 }
 
+type shadowReference struct {
+	header vbkarchive.Header
+	proof  accounts.AccProofResult
+}
+
+func (s shadowReference) ChainId() hexutil.Uint64                    { return 1 }
+func (s shadowReference) GetHeaderByNumber(string) vbkarchive.Header { return s.header }
+func (s shadowReference) GetProof(address common.Address, keys []common.Hash, block rpc.BlockNumberOrHash) (accounts.AccProofResult, error) {
+	if block.BlockHash == nil || *block.BlockHash != s.header.Hash || !block.RequireCanonical || address != s.proof.Address || len(keys) != 2 {
+		return accounts.AccProofResult{}, errors.New("unexpected native proof request")
+	}
+	return s.proof, nil
+}
+
 // The node has already executed two heights beyond the durable checkpoint.
 // Recover the missing first successor and publish the queued second one.
 func TestVBKService(t *testing.T) {
@@ -84,6 +98,7 @@ func TestVBKService(t *testing.T) {
 	data, err := os.ReadFile("../../internal/vbkarchive/testdata/launch.json")
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, &f))
+	referenceProof := f.Proof
 	f.Proof.StorageProof = nil
 	n := uint64(f.Header.Number)
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(chainspec.MainnetGenesisBlock()), execmoduletester.WithoutSystemContracts())
@@ -165,6 +180,18 @@ func TestVBKService(t *testing.T) {
 			require.NoError(t, client.CallContext(ctx, &got, "eth_getProof", f.Proof.Address, []string{"0x5"}, hexutil.EncodeUint64(n+1)))
 			require.Equal(t, f.Proof.AccountProof, got.AccountProof)
 			require.Len(t, got.StorageProof, 1)
+			// Compare both loopback routes with a separate reference over the
+			// same launch root while the writer still owns its exclusive lock.
+			server := rpc.NewServer(1, false, false, false, logger, 0)
+			defer server.Stop()
+			require.NoError(t, server.RegisterName("eth", shadowReference{headers[2], referenceProof}))
+			reference := rpc.DialInProc(server, logger)
+			defer reference.Close()
+			report, compareErr := vbkarchive.LiveShadow(ctx, reference, client, 0, []common.Hash{{31: 5}, {30: 3, 31: 231}})
+			require.NoError(t, compareErr)
+			require.Equal(t, n+2, report.Height)
+			require.Equal(t, headers[2].Hash, report.Hash)
+			require.Equal(t, []string{referenceProof.StorageProof[0].Value.String(), referenceProof.StorageProof[1].Value.String()}, report.Values)
 		}()
 	}
 	// A crash left the next height saved before checkpoint cleanup.
@@ -179,7 +206,16 @@ func TestVBKService(t *testing.T) {
 	svc := makeService()
 	require.NoError(t, svc.start(ctx))
 	status, err := (archiveMonitor{svc}).Status(ctx)
-	svc.stop()
+	func() {
+		defer svc.stop()
+		client, e := rpc.DialHTTP(endpoint, logger)
+		require.NoError(t, e)
+		defer client.Close()
+		var strict accounts.AccProofResult
+		require.NoError(t, client.CallContext(ctx, &strict, "vbk_getArchivedProof", f.Proof.Address, []string{"0x5"}, rpc.BlockNumberOrHashWithHash(headers[3].Hash, true)))
+		require.Equal(t, f.Proof.AccountProof, strict.AccountProof)
+	}()
+
 	require.NoError(t, err)
 	require.Equal(t, n+3, status.Checkpoint)
 	ro, err := vbkarchive.OpenReadOnly(ctx, cfg.VBKArchive)

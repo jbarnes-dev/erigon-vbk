@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -22,10 +24,21 @@ func run(ctx context.Context) error {
 	path := flag.String("db", "", "parent directory for vbk-mainnet-v1")
 	url := flag.String("rpc", "http://127.0.0.1:8545", "trusted Erigon HTTP endpoint")
 	incremental := flag.Bool("incremental", false, "trace adjacent delegator storage changes during backfill")
-	timeout := flag.Duration("timeout", 2*time.Minute, "total deadline for measure, catch-up, health, lookup, recovery-status or shadow")
+	timeout := flag.Duration("timeout", 2*time.Minute, "deadline per sync batch or total for measure, catch-up, health, lookup, recovery-status or shadow")
+	reserve := flag.Uint64("reserve-gib", 16, "minimum available GiB before each sync batch")
+	pause := flag.Duration("batch-pause", time.Second, "delay between sync batches")
 	flag.Parse()
+	if flag.Arg(0) == "live-shadow" {
+		if *path != "" {
+			return errors.New("live-shadow uses RPC only, omit -db")
+		}
+		return liveShadow(ctx, *url, flag.Args()[1:], *timeout, os.Stdout)
+	}
 	if *path == "" || flag.NArg() == 0 {
-		return errors.New("usage: vbk-archive -db DIR [-rpc URL] [-incremental] stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | measure FIRST LAST | proof HEIGHT [0xWORD ...]")
+		return errors.New("usage: vbk-archive [-rpc URL] live-shadow PORT (checkpoint|HEIGHT) [0xWORD ...] or vbk-archive -db DIR [-rpc URL] [-incremental] sync LIMIT [BATCHES] | stats | recovery-status | health MAX_LAG | lookup HEIGHT [0xWORD ...] | shadow FIRST LAST [0xWORD ...] | bootstrap LIMIT | recover LIMIT | catch-up LIMIT | advance LIMIT | backfill FIRST LAST | measure FIRST LAST | proof HEIGHT [0xWORD ...]")
+	}
+	if flag.Arg(0) == "sync" {
+		return syncArchive(ctx, *path, *url, flag.Args()[1:], syncOptions{*timeout, *pause, *reserve, *incremental}, os.Stdout)
 	}
 	if flag.Arg(0) == "measure" {
 		return measure(ctx, *path, *url, flag.Args()[1:], *timeout, *incremental, os.Stdout)
@@ -249,11 +262,50 @@ func monitor(ctx context.Context, path, url string, args []string, output io.Wri
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx)
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func liveShadow(ctx context.Context, url string, args []string, timeout time.Duration, out io.Writer) error {
+	if len(args) < 2 || len(args) > 66 || timeout <= 0 {
+		return errors.New("expected live-shadow PORT (checkpoint|HEIGHT) [0xWORD ...] and positive timeout")
+	}
+	port, err := strconv.ParseUint(args[0], 10, 16)
+	if err != nil || port == 0 {
+		return errors.New("expected private loopback port 1 to 65535")
+	}
+	var n uint64
+	if args[1] != "checkpoint" {
+		n, err = strconv.ParseUint(args[1], 10, 64)
+		if err != nil || vbkarchive.ValidateLookup(n, len(args)-2) != nil {
+			return errors.New("expected checkpoint or deployed height")
+		}
+	}
+	keys, err := parseKeys(args[2:])
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	hc := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ref, err := rpc.DialHTTPWithClient(url, hc, log.New())
+	if err != nil {
+		return err
+	}
+	defer ref.Close()
+	private, err := rpc.DialHTTPWithClient(fmt.Sprintf("http://127.0.0.1:%d", port), hc, log.New())
+	if err != nil {
+		return err
+	}
+	defer private.Close()
+	result, err := vbkarchive.LiveShadow(ctx, ref, private, n, keys)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(result)
 }

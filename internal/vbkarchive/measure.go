@@ -126,11 +126,10 @@ func Measure(ctx context.Context, db kv.RwDB, url string, first, last uint64, in
 	covered, runErr := runBackfill(ctx, db, client, first, last, incremental)
 	m.Covered = covered
 	m.Elapsed = time.Since(start)
-	if ctx.Err() != nil {
-		if runErr != nil {
-			return m, runErr
-		}
-		return m, ctx.Err()
+	if canceled := ctx.Err(); canceled != nil {
+		// An HTTP response can race cancellation. Preserve both errors even
+		// when the transport reports EOF before it observes the cancellation.
+		return m, errors.Join(canceled, runErr)
 	}
 	m.After, err = Stats(ctx, db)
 	if err != nil {

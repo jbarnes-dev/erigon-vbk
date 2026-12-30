@@ -196,6 +196,10 @@ func compareProof(ctx context.Context, db kv.RoDB, client *rpc.Client, h Header,
 	if again != h {
 		return errors.New("header changed during comparison")
 	}
+	return compareProofFields(got, want)
+}
+
+func compareProofFields(got, want map[string]any) error {
 	// Compare JSON fields so an omitted zero quantity cannot decode as a match.
 	for field, value := range got {
 		if field == "address" {

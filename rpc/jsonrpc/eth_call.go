@@ -454,6 +454,12 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 
 // GetProof implements eth_getProof; historical blocks are supported as far back as the commitment history allows.
 func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (*accounts.AccProofResult, error) {
+	return api.resolveProof(ctx, address, storageKeys, blockNrOrHashArg, false)
+}
+
+// The private diagnostic shares all public request and state-floor checks.
+// An archive miss must never be masked by a successful native fallback.
+func (api *APIImpl) resolveProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash, archiveOnly bool) (*accounts.AccProofResult, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	if len(storageKeys) > maxGetProofKeys {
 		return nil, &rpc.CustomError{
@@ -496,11 +502,14 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 		storageKeysConverted[i].Hash.SetBytes(s)
 		storageKeysConverted[i].KeyLength = len(s)
 	}
-	if api.proofArchive != nil && !isLatest && vbkarchive.Supports(address, blockNumber) {
+	if api.proofArchive != nil && (archiveOnly || !isLatest) && vbkarchive.Supports(address, blockNumber) {
 		proof, lookupErr := api.archivedProof(ctx, roTx, address, storageKeysConverted, blockNumber, blockHash)
 		if lookupErr != nil || proof != nil {
 			return proof, lookupErr
 		}
+	}
+	if archiveOnly {
+		return nil, errors.New("no published archive proof for this request")
 	}
 	proof, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
 	if err != nil {

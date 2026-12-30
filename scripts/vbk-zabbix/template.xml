@@ -1,0 +1,274 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<zabbix_export>
+    <version>5.0</version>
+    <date>2026-12-30T03:15:51Z</date>
+    <groups>
+        <group>
+            <name>Templates/Applications</name>
+        </group>
+    </groups>
+    <templates>
+        <template>
+            <template>Template Erigon VBK Archive</template>
+            <name>Template Erigon VBK Archive</name>
+            <description>Private VBK archive status from the local Erigon host.</description>
+            <groups>
+                <group>
+                    <name>Templates/Applications</name>
+                </group>
+            </groups>
+            <items>
+                <item>
+                    <name>Erigon VBK archive report</name>
+                    <key>erigon.vbk.report</key>
+                    <delay>1m</delay>
+                    <history>7d</history>
+                    <trends>0</trends>
+                    <value_type>TEXT</value_type>
+                </item>
+                <item>
+                    <name>Erigon VBK RPC check failed</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.rpcFailed</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.rpcFailed</params>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK archive lag</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.lag</key>
+                    <delay>0</delay>
+                    <value_type>FLOAT</value_type>
+                    <units>!blocks</units>
+                    <description>Finalized height minus checkpoint. -1 means unavailable.</description>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.lag</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK poll age</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.pollAge</key>
+                    <delay>0</delay>
+                    <value_type>FLOAT</value_type>
+                    <units>s</units>
+                    <description>Age of latest poll. -1 means missing or invalid timestamp.</description>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.pollAge</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK pending proofs</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.pending</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.pending</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK pending queue full</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.pendingFull</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.pendingFull</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK capture writer failed</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.writerFailed</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.writerFailed</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK poll failed</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.pollError</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.pollError</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK capture gap</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.gap</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.gap</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK published checkpoint</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.checkpoint</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.checkpoint</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+                <item>
+                    <name>Erigon VBK observed finalized height</name>
+                    <type>DEPENDENT</type>
+                    <key>erigon.vbk.finalized</key>
+                    <delay>0</delay>
+                    <preprocessing>
+                        <step>
+                            <type>JSONPATH</type>
+                            <params>$.finalized</params>
+                            <error_handler>DISCARD_VALUE</error_handler>
+                        </step>
+                    </preprocessing>
+                    <master_item>
+                        <key>erigon.vbk.report</key>
+                    </master_item>
+                </item>
+            </items>
+            <macros>
+                <macro>
+                    <macro>{$VBK.LAG.WARN}</macro>
+                    <value>64</value>
+                </macro>
+                <macro>
+                    <macro>{$VBK.POLL.MAXAGE}</macro>
+                    <value>90</value>
+                </macro>
+                <macro>
+                    <macro>{$VBK.PENDING.WARN}</macro>
+                    <value>768</value>
+                </macro>
+            </macros>
+        </template>
+    </templates>
+    <triggers>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.min(#3)}=1 and {Template Erigon VBK Archive:erigon.vbk.rpcFailed.count(5m)}&gt;=3</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0</recovery_expression>
+            <name>Erigon VBK private RPC check is failing</name>
+            <priority>AVERAGE</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.report.nodata(5m)}=1</expression>
+            <name>Erigon VBK archive report missing for five minutes</name>
+            <priority>HIGH</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.writerFailed.last()}=1</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.writerFailed.last()}=0</recovery_expression>
+            <name>Erigon VBK capture writer failed</name>
+            <priority>HIGH</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pollError.last()}=1</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pollError.last()}=0</recovery_expression>
+            <name>Erigon VBK archive poll failed</name>
+            <priority>AVERAGE</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and ({Template Erigon VBK Archive:erigon.vbk.pollAge.last()}&gt;{$VBK.POLL.MAXAGE} or ({Template Erigon VBK Archive:erigon.vbk.pollAge.count(#3,-1,eq)}=3 and {Template Erigon VBK Archive:erigon.vbk.rpcFailed.max(#3)}=0))</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pollAge.last()}&gt;=0 and {Template Erigon VBK Archive:erigon.vbk.pollAge.last()}&lt;={$VBK.POLL.MAXAGE}</recovery_expression>
+            <name>Erigon VBK archive poll is stale</name>
+            <priority>HIGH</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.max(#3)}=0 and {Template Erigon VBK Archive:erigon.vbk.lag.min(#3)}&gt;{$VBK.LAG.WARN} and {Template Erigon VBK Archive:erigon.vbk.lag.count(5m)}&gt;=3</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.lag.last()}&gt;=0 and {Template Erigon VBK Archive:erigon.vbk.lag.last()}&lt;={$VBK.LAG.WARN}</recovery_expression>
+            <name>Erigon VBK archive checkpoint is lagging</name>
+            <priority>WARNING</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.max(#3)}=0 and {Template Erigon VBK Archive:erigon.vbk.gap.count(#3,1,eq)}=3</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.gap.last()}=0</recovery_expression>
+            <name>Erigon VBK capture gap persists</name>
+            <priority>WARNING</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.max(#3)}=0 and {Template Erigon VBK Archive:erigon.vbk.pending.min(#3)}&gt;={$VBK.PENDING.WARN} and {Template Erigon VBK Archive:erigon.vbk.pending.count(5m)}&gt;=3 and {Template Erigon VBK Archive:erigon.vbk.pendingFull.last()}=0</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pending.last()}&lt;{$VBK.PENDING.WARN}</recovery_expression>
+            <name>Erigon VBK pending queue is near capacity</name>
+            <priority>WARNING</priority>
+        </trigger>
+        <trigger>
+            <expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pendingFull.last()}=1</expression>
+            <recovery_mode>RECOVERY_EXPRESSION</recovery_mode>
+            <recovery_expression>{Template Erigon VBK Archive:erigon.vbk.rpcFailed.last()}=0 and {Template Erigon VBK Archive:erigon.vbk.pendingFull.last()}=0</recovery_expression>
+            <name>Erigon VBK pending queue is full</name>
+            <priority>HIGH</priority>
+        </trigger>
+    </triggers>
+</zabbix_export>
